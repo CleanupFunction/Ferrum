@@ -372,7 +372,7 @@ fn report(raw: &str) -> String {
 
 /// `claudeForkedSkillToolUseId`: a `context: fork` skill's `task_started` names no tool call;
 /// its frames name `forked-command-<skill>` as their parent instead.
-fn forked_skill_call(message: &Value) -> Option<String> {
+pub(super) fn forked_skill_call(message: &Value) -> Option<String> {
     let skill = message["description"].as_str().unwrap_or_default().trim();
     (message["tool_use_id"].is_null()
         && message["task_type"] == "local_agent"

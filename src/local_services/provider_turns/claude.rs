@@ -114,6 +114,18 @@ enum Transcript {
 /// The transcript state of `session` under Claude Code's projects directory:
 /// `CLAUDE_CONFIG_DIR` (relative to the turn's folder) or `~/.claude`.
 async fn transcript_state(spec: &TurnSpec, provider: &ProviderTurn, session: &str) -> Transcript {
+    let Some(projects) = projects_dir(spec, provider) else {
+        return Transcript::Missing;
+    };
+    let file = format!("{session}.jsonl");
+    tokio::task::spawn_blocking(move || transcript_in(&projects, &file))
+        .await
+        .unwrap_or(Transcript::Missing)
+}
+
+/// Claude Code's projects directory: under `CLAUDE_CONFIG_DIR` (relative to the turn's folder)
+/// or `~/.claude`.
+fn projects_dir(spec: &TurnSpec, provider: &ProviderTurn) -> Option<std::path::PathBuf> {
     let configured = spec
         .env
         .iter()
@@ -124,16 +136,9 @@ async fn transcript_state(spec: &TurnSpec, provider: &ProviderTurn, session: &st
         .or_else(|| Some(provider.home_path.trim().to_owned()).filter(|v| !v.is_empty()));
     let base = match configured {
         Some(dir) => std::path::Path::new(&spec.cwd).join(dir),
-        None => match std::env::var_os("HOME") {
-            Some(home) => std::path::Path::new(&home).join(".claude"),
-            None => return Transcript::Missing,
-        },
+        None => std::path::Path::new(&std::env::var_os("HOME")?).join(".claude"),
     };
-    let projects = base.join("projects");
-    let file = format!("{session}.jsonl");
-    tokio::task::spawn_blocking(move || transcript_in(&projects, &file))
-        .await
-        .unwrap_or(Transcript::Missing)
+    Some(base.join("projects"))
 }
 
 fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
@@ -221,6 +226,12 @@ struct Attempt<'a> {
     /// Forked skills' `task_notification`s, held until the fork's own frames are in (Claude
     /// Code sends them after it, ending where the root turn resumes).
     held_forks: Vec<Value>,
+    /// Forked skills followed through their transcripts while they run.
+    forks: Vec<super::claude_forks::ForkFollow>,
+    /// When the running forks' transcripts are next read.
+    next_fork_poll: Option<tokio::time::Instant>,
+    /// Claude Code's projects directory, where a fork's transcript is.
+    projects: Option<std::path::PathBuf>,
     resume: Option<&'a str>,
     /// The thread's running CLI took the turn: it has its MCP servers.
     reused: bool,
@@ -538,6 +549,9 @@ impl<'a> Attempt<'a> {
             sink,
             cli,
             held_forks: Vec::new(),
+            forks: Vec::new(),
+            next_fork_poll: None,
+            projects: projects_dir(spec, provider),
             resume,
             reused,
             switched_from,
@@ -806,6 +820,10 @@ impl<'a> Attempt<'a> {
                     continue;
                 }
                 _ = sleep_until(deadline) => return Outcome::Ended(TurnEnd::interrupted(true)),
+                _ = sleep_until(self.next_fork_poll), if self.next_fork_poll.is_some() => {
+                    self.poll_forks().await;
+                    continue;
+                }
                 response = next_response(self.responses) => {
                     self.respond(response).await;
                     continue;
@@ -915,6 +933,51 @@ impl<'a> Attempt<'a> {
         }
     }
 
+    /// Read the running forks' transcripts, then poll again in a second.
+    async fn poll_forks(&mut self) {
+        let mut forks = std::mem::take(&mut self.forks);
+        for fork in forks.iter_mut().filter(|fork| !fork.finished) {
+            self.drain_fork(fork).await;
+        }
+        self.forks = forks;
+        self.next_fork_poll = self
+            .forks
+            .iter()
+            .any(|fork| !fork.finished)
+            .then(|| tokio::time::Instant::now() + super::claude_forks::POLL);
+    }
+
+    /// A fork ended: read the rest of its transcript, waiting once for its report to be
+    /// written when it was not yet (`WORKFLOW_MEMBER_TRANSCRIPT_FLUSH_MS`).
+    async fn finish_fork(&mut self, task: &str) {
+        let Some(index) = self.forks.iter().position(|fork| fork.task == task) else {
+            return;
+        };
+        let mut fork = self.forks.remove(index);
+        self.drain_fork(&mut fork).await;
+        if fork.located() && !fork.turn_ended {
+            tokio::time::sleep(super::claude_forks::FLUSH).await;
+            self.drain_fork(&mut fork).await;
+        }
+        fork.finished = true;
+        self.forks.insert(index, fork);
+        if !self.forks.iter().any(|fork| !fork.finished) {
+            self.next_fork_poll = None;
+        }
+    }
+
+    /// Show what `fork`'s transcript holds that was not shown yet.
+    async fn drain_fork(&mut self, fork: &mut super::claude_forks::ForkFollow) {
+        let (Some(projects), Some(session)) = (self.projects.clone(), self.session.clone()) else {
+            return;
+        };
+        for line in fork.read(&projects, &session).await {
+            for item in child_items(&mut self.cli.subagents, &line, false).unwrap_or_default() {
+                self.sink.send(ProviderEvent::TurnItem { item });
+            }
+        }
+    }
+
     async fn handle(&mut self, message: Value) -> Option<Outcome> {
         let before = self.cli.background.published();
         self.cli.background.observe_turn(&message);
@@ -966,12 +1029,34 @@ impl<'a> Attempt<'a> {
         // Subagents' own messages stay inside their tool call; a native subagent's go to its
         // child thread.
         let nested = !message["parent_tool_use_id"].is_null();
-        for item in child_items(&mut self.cli.subagents, &message).unwrap_or_default() {
+        // A fork's frame its transcript already showed is not shown again.
+        let shown = message["parent_tool_use_id"].as_str().is_some_and(|call| {
+            message["uuid"].as_str().is_some_and(|uuid| {
+                self.forks
+                    .iter()
+                    .any(|fork| fork.call == call && fork.shown(uuid))
+            })
+        });
+        let items = if shown {
+            None
+        } else {
+            child_items(&mut self.cli.subagents, &message, true)
+        };
+        for item in items.unwrap_or_default() {
             self.sink.send(ProviderEvent::TurnItem { item });
         }
         // A fork's frames end where the root turn resumes (a system frame can come between).
         let fork_frames_done =
             kind == "result" || (matches!(kind, "user" | "assistant" | "stream_event") && !nested);
+        if fork_frames_done && !self.held_forks.is_empty() {
+            // The fork's transcript is done with once its frames are in.
+            let ended: Vec<String> = self
+                .held_forks
+                .iter()
+                .filter_map(|held| held["task_id"].as_str().map(str::to_owned))
+                .collect();
+            self.forks.retain(|fork| !ended.contains(&fork.task));
+        }
         if fork_frames_done {
             for held in std::mem::take(&mut self.held_forks) {
                 for item in self.cli.subagents.frame(&held, self.model.as_deref()) {
@@ -985,6 +1070,9 @@ impl<'a> Attempt<'a> {
                 .as_str()
                 .is_some_and(|task| self.cli.subagents.forked(task));
         if forked_end {
+            // Read the rest of the transcript, the report too, before the fork can settle.
+            let task = message["task_id"].as_str().unwrap_or_default().to_owned();
+            self.finish_fork(&task).await;
             self.held_forks.push(message.clone());
         } else if kind == "system"
             && matches!(
@@ -994,6 +1082,21 @@ impl<'a> Attempt<'a> {
         {
             for item in self.cli.subagents.frame(&message, self.model.as_deref()) {
                 self.sink.send(ProviderEvent::TurnItem { item });
+            }
+            // A forked skill's transcript is followed while it runs: the stream withholds its
+            // frames until it ends.
+            if message["subtype"] == "task_started" {
+                if let Some(call) = super::claude_subagents::forked_skill_call(&message) {
+                    let task = message["task_id"].as_str().unwrap_or_default().to_owned();
+                    if self.cli.subagents.forked(&task) {
+                        self.forks.retain(|fork| fork.call != call);
+                        self.forks
+                            .push(super::claude_forks::ForkFollow::new(task, call));
+                        self.next_fork_poll.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + super::claude_forks::POLL
+                        });
+                    }
+                }
             }
         }
         match kind {
@@ -1696,9 +1799,14 @@ impl<'a> Attempt<'a> {
 pub(super) fn child_items(
     subagents: &mut super::claude_subagents::ClaudeSubagents,
     message: &Value,
+    running_again: bool,
 ) -> Option<Vec<ProviderItem>> {
     let task = subagents.task_of(message["parent_tool_use_id"].as_str()?)?;
-    let mut items: Vec<ProviderItem> = subagents.child_frame(&task, message).into_iter().collect();
+    let mut items: Vec<ProviderItem> = if running_again {
+        subagents.child_frame(&task, message).into_iter().collect()
+    } else {
+        Vec::new()
+    };
     items.extend(subagents.child_message(&task, message));
     let blocks = message["message"]["content"]
         .as_array()

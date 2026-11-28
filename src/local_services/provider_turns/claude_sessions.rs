@@ -357,7 +357,7 @@ async fn read_idle(
                         // A background subagent's own message is recorded as it arrives, as
                         // the reference's adapter routes it, not kept for the wake turn.
                         if let Some(mut items) =
-                            super::claude::child_items(&mut cli.subagents, message)
+                            super::claude::child_items(&mut cli.subagents, message, true)
                         {
                             // The child's own records first, then its subagent, as the
                             // reference writes the child's message before its parent's row.
