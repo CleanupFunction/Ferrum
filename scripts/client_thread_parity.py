@@ -298,6 +298,10 @@ PROVIDER_SCENARIOS = [
     # and the child's end, with no turn running, wakes Claude with a run that names the subagent.
     {"name": "claude native subagent background", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_subagent_background.json", "children": True, "settleRuns": 2},
+    # A `context: fork` skill runs as a native subagent too: its task names no tool call, and its
+    # frames, which follow its task's end, name `forked-command-<skill>`; its report is its last reply.
+    {"name": "claude forked skill", "instance": "claudeAgent", "model": "claude-opus-5-5",
+     "scenario": "claude_forked_skill.json", "children": True},
     # The same with the child's own tool call: the child's command shows on its child thread.
     {"name": "claude native subagent tools", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_subagent_tools.json", "children": True},
