@@ -529,11 +529,15 @@ def main():
             expo.close()
             hosts.close()
             read = lambda path: [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-            port = hosts.url.rsplit(":", 1)[1]
+            # The session host's port, only where it follows its host (a URL or host field): bare
+            # digits also occur in other values, such as a screenshot's hex body.
+            host, port = hosts.url.rsplit(":", 1)
+            mask_port = lambda value: json.loads(json.dumps(value).replace(f"{host.split('//', 1)[-1]}:{port}",
+                                                                            f"{host.split('//', 1)[-1]}:<port>"))
             results[name] = normalized({
-                "answers": json.loads(json.dumps(answers).replace(port, "<port>")),
+                "answers": mask_port(answers),
                 "requests": requests,
-                "session requests": json.loads(json.dumps(read(sessions_log)).replace(port, "<port>")),
+                "session requests": mask_port(read(sessions_log)),
                 "session hosts": read(hosts_log),
                 "refused": sorted({entry.split(" ", 1)[1] for entry in refused + proxy.refused})})
     assert_nothing_escaped()
