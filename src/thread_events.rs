@@ -917,6 +917,7 @@ fn diff_with_command(
         .collect();
     let old_nodes = by_id(before, "nodes");
     let old_subagents = by_id(before, "subagents");
+    let old_sessions = by_id(before, "providerSessions");
     let push_collection = |out: &mut Vec<Value>, name: &str| {
         let (_, created, updated) = COLLECTIONS
             .iter()
@@ -957,6 +958,20 @@ fn diff_with_command(
                     .is_some_and(|t| t != thread_id)
             {
                 continue;
+            }
+            // A Pi turn that a stop interrupted ends ready (`finalizeTurn`) before its process
+            // exits and the session stops, in one batch with the turn's end.
+            if name == "providerSessions"
+                && order == Order::End
+                && record["driver"] == crate::workspace::provider::PI
+                && record["status"] == "stopped"
+                && old_sessions
+                    .get(record["id"].as_str().unwrap_or_default())
+                    .is_some_and(|old| old["status"] == "running")
+            {
+                let mut ready = record.clone();
+                ready["status"] = json!("ready");
+                out.push(event(thread_id, updated, &ready, occurred_at));
             }
             out.push(event(
                 thread_id,
@@ -1479,6 +1494,23 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn a_stopped_pi_session_reports_its_turn_ready_first() {
+        let session =
+            |status: &str| json!({"id": "ps", "driver": "pi", "status": status, "updatedAt": "x"});
+        let before = json!({"thread": {"id": "t"}, "providerSessions": [session("running")]});
+        let after = json!({"thread": {"id": "t"}, "providerSessions": [session("stopped")]});
+        let statuses = |order| {
+            diff("t", &before, &after, "x", order)
+                .unwrap()
+                .iter()
+                .map(|e| e["payload"]["status"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(statuses(Order::End), ["ready", "stopped"]);
+        assert_eq!(statuses(Order::Default), ["stopped"]);
     }
 
     #[test]
