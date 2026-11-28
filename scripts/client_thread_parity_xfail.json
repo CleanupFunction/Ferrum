@@ -232,5 +232,11 @@
   },
   "claude delegate stop": {
     "live": "Racy: seen both matching and differing on main (daaf2a2: 7 of 8 pinned local rounds matched, 1 differed) and here (11 of 16): after the parent's Stop, the stopped run's checkpoint capture (checkpoint.captured, its turn item and run.updated) and the delegated child's completion (its subagent and context transfer) are committed by separate tasks, so either can stream first."
+  },
+  "claude approval": {
+    "live": "Racy: seen both matching and differing. After the approval request, the reference's Claude adapter reports the requested tool call again (turn-item.updated command_execution, running) once the stream it held back while the permission callback ran comes through; Rust always sends it there. In CI the reference sometimes left it out (claude approval on main 1094d4f, job 140922845968; claude approval declined on #375 cf3c622 and #397 095723e, passing on re-run), and in 2 of 5 local runs on main adc0e7c. Against 2e830d77 under taskset -c 0-3 with four busy loops, both servers sent the same sequence in 20 of 20 runs of each scenario."
+  },
+  "claude approval declined": {
+    "live": "Racy: seen both matching and differing. After the approval request, the reference's Claude adapter reports the requested tool call again (turn-item.updated command_execution, running) once the stream it held back while the permission callback ran comes through; Rust always sends it there. In CI the reference sometimes left it out (claude approval on main 1094d4f, job 140922845968; claude approval declined on #375 cf3c622 and #397 095723e, passing on re-run), and in 2 of 5 local runs on main adc0e7c. Against 2e830d77 under taskset -c 0-3 with four busy loops, both servers sent the same sequence in 20 of 20 runs of each scenario."
   }
 }
