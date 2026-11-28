@@ -190,6 +190,13 @@ Every measurement runs several times: 5 startups, 3 latency servers, and 3 throu
 
 ### Where Rust is slower
 
+Two rows of the headline favor the reference:
+
+- **Turns per second** (about 0.9×). Ferrum's own throughput has not changed: 4.3–5.7 Codex turns per second in each CI run since 2026-11-26. The reference's rose when the pin moved: 1.9 turns per second at `fd0331c`, 7.1 at `44a53337` and 4.5–4.8 at `2e830d77`, so the ratio went from 2.4× to about 0.9×. Ferrum still uses less CPU per turn (1.1–1.2×). Its median turn takes longer (about 1.9 s against 1.6 s on the runner). The cause is not yet measured.
+- **Idle CPU on a large database with clients** (0.7×: 15 against 10 ms per 10 s). Both are one or two of the 10 ms clock ticks the kernel counts CPU time in, so the measurement cannot tell them apart.
+
+Fixed:
+
 `server.getConfig` used to take longer in Rust: on every call it ran `git rev-parse` to decide whether to offer a scratch folder, and looked for editors and remote targets again. It now keeps those answers as the reference does: editors and remote targets for a minute, served stale while a refresh runs (`makeStaleWhileRevalidate`), and the git check for good once git has answered (`ManagedProjectFolders.ts`). On one machine, Rust's p50 went from 15.8 ms to 1.78 ms, against the reference's 2.6 ms.
 
 Idle CPU used to be counted with the processes the server reaps while idle, which are the fake CLIs that stand in for provider status probes. Counted as the server's own time, Rust used about as much as the reference (80 ms against 83 ms per 10 s). Nearly all of it was the provider status scheduler: four times a second it re-read and parsed `settings.json`, filled in its secrets, and rebuilt every provider's row, to notice a change. It now skips a tick when the settings file, the secret files and the model catalog are unchanged and no check is due, which leaves about 7 ms per 10 s.
