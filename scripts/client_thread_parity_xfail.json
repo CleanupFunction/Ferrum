@@ -92,16 +92,13 @@
     "live": "Racy: matched in 13 of 15 pinned local runs on main (12 of 12 ordinary and 1 of 3 on one CPU). In the other two, the reference reported the running session before the running turn. In CI it also repeated the assistant message and item after the first assistant item (#382), or the reasoning item, assistant message and item before the session became ready (#384)."
   },
   "opencode approval": {
-    "live": "The reference reports the session waiting while the permission is open, running when the provider confirms the reply and ready before the final assistant item. Ferrum reports the ready session after that item.",
-    "live content": "The reference's adapter reports its provider session waiting while the request is open and running again once it is answered (ready, running, waiting, running, ready); Rust's session record has no waiting status and goes from running to ready."
+    "live": "Only batch placement remains (\"live content\" matches): the reference's commit batch streams its provider session's latest state in whichever batch commits next, so its ready lands before the final assistant item; Rust streams it after that item."
   },
   "opencode approval declined": {
-    "live": "The reference reports the session waiting while the permission is open, running when the provider confirms the reply and ready before the final assistant item. Ferrum reports the ready session after that item.",
-    "live content": "The reference's adapter reports its provider session waiting while the request is open and running again once it is answered (ready, running, waiting, running, ready); Rust's session record has no waiting status and goes from running to ready."
+    "live": "Only batch placement remains (\"live content\" matches): the reference's commit batch streams its provider session's latest state in whichever batch commits next, so its ready lands before the final assistant item; Rust streams it after that item."
   },
   "opencode approval for session": {
-    "live": "The reference reports the session waiting while the permission is open, running when the provider confirms the reply and ready before the final assistant item. Ferrum reports the ready session after that item.",
-    "live content": "The reference's adapter reports its provider session waiting while the request is open and running again once it is answered (ready, running, waiting, running, ready); Rust's session record has no waiting status and goes from running to ready."
+    "live": "Only batch placement remains (\"live content\" matches): the reference's commit batch streams its provider session's latest state in whichever batch commits next, so its ready lands before the final assistant item; Rust streams it after that item."
   },
   "opencode steer": {
     "live": "Racy: matched in 14 of 16 runs against the pinned reference. The reference sometimes publishes an additional completed assistant item before its final message."
