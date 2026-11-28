@@ -218,6 +218,9 @@ struct PendingPermission {
 struct Attempt<'a> {
     sink: &'a Sink,
     cli: Cli,
+    /// Forked skills' `task_notification`s, held until the fork's own frames are in (Claude
+    /// Code sends them after it, ending where the root turn resumes).
+    held_forks: Vec<Value>,
     resume: Option<&'a str>,
     /// The thread's running CLI took the turn: it has its MCP servers.
     reused: bool,
@@ -534,6 +537,7 @@ impl<'a> Attempt<'a> {
         let mut attempt = Attempt {
             sink,
             cli,
+            held_forks: Vec::new(),
             resume,
             reused,
             switched_from,
@@ -965,7 +969,24 @@ impl<'a> Attempt<'a> {
         for item in child_items(&mut self.cli.subagents, &message).unwrap_or_default() {
             self.sink.send(ProviderEvent::TurnItem { item });
         }
-        if kind == "system"
+        // A fork's frames end where the root turn resumes (a system frame can come between).
+        let fork_frames_done =
+            kind == "result" || (matches!(kind, "user" | "assistant" | "stream_event") && !nested);
+        if fork_frames_done {
+            for held in std::mem::take(&mut self.held_forks) {
+                for item in self.cli.subagents.frame(&held, self.model.as_deref()) {
+                    self.sink.send(ProviderEvent::TurnItem { item });
+                }
+            }
+        }
+        let forked_end = kind == "system"
+            && message["subtype"] == "task_notification"
+            && message["task_id"]
+                .as_str()
+                .is_some_and(|task| self.cli.subagents.forked(task));
+        if forked_end {
+            self.held_forks.push(message.clone());
+        } else if kind == "system"
             && matches!(
                 message["subtype"].as_str(),
                 Some("task_started" | "task_progress" | "task_notification")

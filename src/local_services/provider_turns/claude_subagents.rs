@@ -34,6 +34,10 @@ struct Task {
     result: Option<String>,
     /// Whether a message of the child arrived, which reports the subagent running again.
     heard: bool,
+    /// A `context: fork` skill: its summary is only its name, so its report is its last reply.
+    forked: bool,
+    /// The child's last reply, and the message it came in (`lastAssistantText`).
+    last_reply: Option<(String, Option<String>)>,
 }
 
 /// `claudeTaskOutcome`.
@@ -123,6 +127,12 @@ impl ClaudeSubagents {
         self.item(&task_id)
     }
 
+    /// Whether `task_id` is a forked skill's task, whose `task_notification` waits for the
+    /// fork's own frames, which Claude Code sends after it.
+    pub(crate) fn forked(&self, task_id: &str) -> bool {
+        self.tasks.get(task_id).is_some_and(|task| task.forked)
+    }
+
     /// The task a child's message belongs to, by its `parent_tool_use_id`.
     pub(crate) fn task_of(&self, call: &str) -> Option<String> {
         self.by_call.get(call).cloned()
@@ -138,7 +148,11 @@ impl ClaudeSubagents {
                 if message["task_type"] != "local_agent" || self.tasks.contains_key(task_id) {
                     return Vec::new();
                 }
-                let call = message["tool_use_id"].as_str().unwrap_or_default();
+                let forked = forked_skill_call(message);
+                let call = match &forked {
+                    Some(call) => call.as_str(),
+                    None => message["tool_use_id"].as_str().unwrap_or_default(),
+                };
                 let input = self.calls.get(call).cloned().unwrap_or(Value::Null);
                 self.by_call.insert(call.to_owned(), task_id.to_owned());
                 let task = Task {
@@ -151,6 +165,8 @@ impl ClaudeSubagents {
                     progress: None,
                     result: None,
                     heard: false,
+                    forked: forked.is_some(),
+                    last_reply: None,
                 };
                 self.tasks.insert(task_id.to_owned(), task);
                 self.this_turn.insert(task_id.to_owned());
@@ -175,15 +191,25 @@ impl ClaudeSubagents {
                     return Vec::new();
                 }
                 task.status = outcome(message["status"].as_str().unwrap_or_default());
-                // The summary is the subagent's result until its Agent call reports it.
-                if let Some(summary) = text(&message["summary"]) {
-                    task.result = Some(summary);
+                // The summary is the subagent's result until its Agent call reports it; a forked
+                // skill's summary is only its name, so its last reply is the report.
+                let result = if task.forked {
+                    task.last_reply.as_ref().map(|(reply, _)| reply.clone())
+                } else {
+                    text(&message["summary"])
+                };
+                if let Some(result) = &result {
+                    task.result = Some(result.clone());
                 }
+                // A result the child's last reply already shows is not shown again.
+                let shown = task.status == "completed"
+                    && result.as_deref().map(normalize)
+                        == task.last_reply.as_ref().map(|(reply, _)| normalize(reply));
                 let mut out = Vec::new();
                 // The task's summary is the child's result message, when it ends with the turn
                 // that started it (a background subagent's end wakes the session instead).
                 let own = self.this_turn.contains(task_id);
-                if let Some(summary) = text(&message["summary"]).filter(|_| own) {
+                if let Some(summary) = result.filter(|r| own && !shown && !r.trim().is_empty()) {
                     out.push(child(
                         task_id,
                         ProviderItem::new(
@@ -221,6 +247,16 @@ impl ClaudeSubagents {
             return Vec::new();
         }
         let body = joined.join("");
+        // The child's last reply (`lastAssistantText`): a message's later text block extends it.
+        if let Some(task) = self.tasks.get_mut(task_id) {
+            let message_id = message["message"]["id"].as_str().map(str::to_owned);
+            task.last_reply = Some(match task.last_reply.take() {
+                Some((reply, previous)) if previous.is_some() && previous == message_id => {
+                    (format!("{reply}\n{body}"), message_id)
+                }
+                _ => (body.clone(), message_id),
+            });
+        }
         vec![child(
             task_id,
             ProviderItem::new(id, "assistant_message", "completed")
@@ -334,6 +370,23 @@ fn report(raw: &str) -> String {
     }
 }
 
+/// `claudeForkedSkillToolUseId`: a `context: fork` skill's `task_started` names no tool call;
+/// its frames name `forked-command-<skill>` as their parent instead.
+fn forked_skill_call(message: &Value) -> Option<String> {
+    let skill = message["description"].as_str().unwrap_or_default().trim();
+    (message["tool_use_id"].is_null()
+        && message["task_type"] == "local_agent"
+        && message["spawn_depth"].as_u64().unwrap_or(1) <= 1
+        && skill.len() > 1
+        && skill.starts_with('/'))
+    .then(|| format!("forked-command-{}", &skill[1..]))
+}
+
+/// `normalizeClaudeResultText`.
+fn normalize(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A record of a child thread, tagged with its task.
 fn child(task_id: &str, item: ProviderItem) -> ProviderItem {
     item.with("subagentChild", task_id)
@@ -431,5 +484,45 @@ mod tests {
         // A trailer naming two ids is the child's own text.
         let mixed = "x\nagentId: a (use SendMessage with to: 'b')";
         assert_eq!(report(mixed), mixed);
+    }
+
+    #[test]
+    fn a_forked_skill_reports_its_last_reply_and_shows_it_once() {
+        let mut subagents = ClaudeSubagents::default();
+        // No tool call: its frames name `forked-command-<skill>`.
+        subagents.frame(
+            &json!({"subtype": "task_started", "task_id": "f1", "task_type": "local_agent",
+                "description": "/readme-title", "spawn_depth": 1, "prompt": "Read it"}),
+            None,
+        );
+        assert!(subagents.forked("f1"));
+        assert_eq!(
+            subagents.task_of("forked-command-readme-title").as_deref(),
+            Some("f1")
+        );
+        let reply = |id: &str, uuid: &str, text: &str| {
+            json!({"type": "assistant", "uuid": uuid,
+                "message": {"id": id, "content": [{"type": "text", "text": text}]}})
+        };
+        subagents.child_message("f1", &reply("m1", "u1", "First"));
+        subagents.child_message("f1", &reply("m2", "u2", "The title"));
+        let ended = subagents.frame(
+            &json!({"subtype": "task_notification", "task_id": "f1", "status": "completed",
+                "summary": "readme-title"}),
+            None,
+        );
+        // Its last reply is its result, which the child already shows: no result message.
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].fields["result"], "The title");
+        // A depth-2 task, or one named by a tool call, is no forked skill.
+        for started in [
+            json!({"subtype": "task_started", "task_id": "x", "task_type": "local_agent",
+                "description": "/skill", "spawn_depth": 2}),
+            json!({"subtype": "task_started", "task_id": "y", "task_type": "local_agent",
+                "description": "/skill", "tool_use_id": "toolu_1"}),
+        ] {
+            subagents.frame(&started, None);
+        }
+        assert!(!subagents.forked("x") && !subagents.forked("y"));
     }
 }
