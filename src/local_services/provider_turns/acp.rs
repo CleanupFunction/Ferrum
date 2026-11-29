@@ -3058,7 +3058,9 @@ impl<'a> Turn<'a> {
                 if let Some(output) = output.filter(|text| !text.is_empty()) {
                     item.fields.insert("output".into(), json!(output));
                 }
-                if matches!(tool.status.as_str(), "completed" | "failed") {
+                // The status it shows: a command the turn's end completed has
+                // its exit code too.
+                if matches!(status, "completed" | "failed") {
                     if let Some(code) = exit_code(&tool.raw_output) {
                         item.fields.insert("exitCode".into(), json!(code));
                     }
@@ -3742,7 +3744,7 @@ fn output_text(value: &Value) -> Option<String> {
 }
 
 fn exit_code(output: &Value) -> Option<i64> {
-    ["exitCode", "exit_code", "code"]
+    ["exit_code", "exitCode", "code"]
         .iter()
         .find_map(|key| output[*key].as_i64())
 }
@@ -3786,14 +3788,78 @@ fn normalize_bash(tool: &mut Tool) {
     let bash = tool.raw_output["type"]
         .as_str()
         .is_some_and(|kind| kind.eq_ignore_ascii_case("bash"));
-    if !bash || tool.status == "inProgress" {
+    if !bash || matches!(tool.status.as_str(), "inProgress" | "pending") {
         return;
     }
     match exit_code(&tool.raw_output) {
+        // A command that exited cleanly with no output Grok shows stays
+        // running; the turn's end completes it.
+        Some(0) if xai_output_text(tool).is_none() => tool.status = "inProgress".into(),
         Some(0) => tool.status = "completed".into(),
         Some(_) => tool.status = "failed".into(),
         None => {}
     }
+}
+
+/// `xAiToolOutputText`: the text a Grok tool's output shows, if any (its raw
+/// output's `text`, `output_for_prompt` or `output`, or a nested `result`'s,
+/// a plain string, or the content's text; not a bash `stdout`).
+fn xai_output_text(tool: &Tool) -> Option<String> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    // `decodeByteText`: a string, or an array of bytes.
+    let bytes = |value: &Value| {
+        text(value).or_else(|| {
+            let array = value.as_array().filter(|a| !a.is_empty())?;
+            let bytes: Option<Vec<u8>> = array
+                .iter()
+                .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+                .collect();
+            String::from_utf8(bytes?)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+    };
+    let raw = &tool.raw_output;
+    if raw.is_object() {
+        if let Some(direct) = text(&raw["text"])
+            .or_else(|| text(&raw["output_for_prompt"]))
+            .or_else(|| bytes(&raw["output"]))
+        {
+            return Some(direct);
+        }
+        let result = if raw["Result"].is_object() {
+            &raw["Result"]
+        } else {
+            &raw["result"]
+        };
+        if result.is_object() {
+            if let Some(nested) = text(&result["output"])
+                .or_else(|| text(&result["text"]))
+                .or_else(|| bytes(&result["output"]))
+            {
+                return Some(nested);
+            }
+        }
+    }
+    if raw.is_string() {
+        return text(raw);
+    }
+    let joined = tool
+        .content
+        .as_array()?
+        .iter()
+        .filter_map(|entry| text(&entry["content"]["text"]).or_else(|| text(&entry["text"])))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let joined = joined.trim();
+    (!joined.is_empty()).then(|| joined.to_owned())
 }
 
 /// A unified patch of the tool's `diff` content blocks, headers only.
@@ -3937,6 +4003,58 @@ mod tests {
         };
         normalize_bash(&mut tool);
         assert_eq!(tool.status, "failed");
+    }
+
+    #[test]
+    fn a_clean_bash_call_with_no_shown_output_stays_running() {
+        let bash = |raw_output: Value, content: Value| {
+            let mut tool = Tool {
+                status: "completed".into(),
+                raw_output,
+                content,
+                ..Tool::default()
+            };
+            normalize_bash(&mut tool);
+            tool.status
+        };
+        // A bash `stdout` is not output Grok shows (`xAiToolOutputText`).
+        assert_eq!(
+            bash(
+                json!({"type": "bash", "exit_code": 0, "stdout": "hi\n"}),
+                json!(null)
+            ),
+            "inProgress"
+        );
+        assert_eq!(
+            bash(
+                json!({"type": "bash", "exitCode": 0, "output": "hi"}),
+                json!(null)
+            ),
+            "completed"
+        );
+        assert_eq!(
+            bash(
+                json!({"type": "bash", "exitCode": 0, "output": [104, 105]}),
+                json!(null)
+            ),
+            "completed"
+        );
+        assert_eq!(
+            bash(
+                json!({"type": "bash", "exitCode": 0, "result": {"text": "ok"}}),
+                json!(null)
+            ),
+            "completed"
+        );
+        let shown = json!([{"type": "content", "content": {"type": "text", "text": "hi"}}]);
+        assert_eq!(
+            bash(json!({"type": "bash", "exitCode": 0}), shown),
+            "completed"
+        );
+        assert_eq!(
+            bash(json!({"type": "bash", "exitCode": 1}), json!(null)),
+            "failed"
+        );
     }
 
     #[test]
