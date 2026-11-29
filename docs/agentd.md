@@ -98,8 +98,8 @@ In short:
   `{id, err: {code, message, detail?}}`. `rpc` errors carry the exact RPC
   error value `LocalWorkspace` returns.
 - Streams (`turn.start`, `term.events`, `term.metadata`, `preview.events`,
-  `device.events`, `clone.events`, `git.stackedAction`, `watch.vcsStatus`,
-  `watch.vcsBranch`, `watch.localServers`) answer `{stream}` and push
+  `device.events`, `clone.events`, `provider.idle`, `git.stackedAction`,
+  `watch.vcsStatus`, `watch.vcsBranch`, `watch.localServers`) answer `{stream}` and push
   `{stream, seq, event}`, ending with `{stream, seq, end: {reason}}`.
 - agentd keeps unacknowledged frames per stream on disk. After a reconnect
   the server sends `hello`, then `resume {streams: {id: lastSeq}}`; agentd
@@ -116,6 +116,18 @@ In short:
   working with an agentd that predates these ops: it stops asking for
   `clone.events`, and `projectClone.start` reports that the workspace
   cannot clone yet.
+- `provider.idle` sends what the providers agentd keeps running between
+  turns report, as `{cursor, wake?, idle?}` frames. A wake is a provider CLI
+  starting work on its own, which opens a continuation run on its thread, and
+  an idle event is a change for a thread's latest run (a background
+  subagent's child answering). agentd starts the feed on the first
+  `provider.idle` stream and keeps the latest 256 frames, so a server that
+  reopens the stream with `{since: cursor}` gets the frames after its cursor
+  first. Frames from before the oldest kept one, or from before an agentd
+  restart, are lost. A server asks for this stream only once something takes
+  the workspace's wakes or idle events, and stops asking if agentd answers
+  `unknownOp`. `provider.retireWake {wake}` tells agentd that a wake's
+  continuation ended without starting; an older agentd ignores it.
 - `idle.state` reports running turns, terminals and processes (running
   clones count as processes), open
   streams and unacknowledged frames, for a supervisor deciding when the

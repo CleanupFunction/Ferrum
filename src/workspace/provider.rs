@@ -245,8 +245,9 @@ pub struct ProviderWake {
 
 /// A provider event a CLI produced while no turn ran, for its app thread's latest run, as the
 /// reference's adapter writes what an idle session reports as it arrives (a background
-/// subagent's child answering). Local to the workspace process, as wakes are.
-#[derive(Clone, Debug)]
+/// subagent's child answering). A remote workspace sends these on its `provider.idle` stream.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderIdleEvent {
     /// The app thread whose turns the CLI runs.
     pub app_thread_id: String,

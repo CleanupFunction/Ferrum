@@ -72,6 +72,76 @@ pub struct Agentd {
     confinement: Confinement,
     preparer: Option<DirPreparer>,
     state: Mutex<SessionState>,
+    /// What the workspace's providers report between turns, once a `provider.idle` stream
+    /// asked for it.
+    idle: std::sync::OnceLock<IdleFeed>,
+}
+
+/// The workspace's provider wakes and idle events as `provider.idle` frames: the latest
+/// [`IDLE_REPLAY`] kept for a stream that resumes after a cursor, and each new one sent live.
+struct IdleFeed {
+    frames: broadcast::Sender<Value>,
+    recent: Arc<Mutex<std::collections::VecDeque<(u64, Value)>>>,
+}
+
+/// How many `provider.idle` frames are kept for a reconnecting server to resume.
+const IDLE_REPLAY: usize = 256;
+
+impl IdleFeed {
+    /// Frames, numbered from 1, for what comes on `wakes` and `events` until both close.
+    fn start(
+        mut wakes: Option<
+            mpsc::UnboundedReceiver<t3code_server::workspace::provider::ProviderWake>,
+        >,
+        mut events: Option<
+            mpsc::UnboundedReceiver<t3code_server::workspace::provider::ProviderIdleEvent>,
+        >,
+    ) -> IdleFeed {
+        let (frames, _) = broadcast::channel(IDLE_REPLAY);
+        let recent = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let feed = IdleFeed {
+            frames: frames.clone(),
+            recent: recent.clone(),
+        };
+        tokio::spawn(async move {
+            let mut cursor = 0u64;
+            loop {
+                let (wake, idle) = tokio::select! {
+                    Some(wake) = async { wakes.as_mut()?.recv().await } => (Some(wake), None),
+                    Some(idle) = async { events.as_mut()?.recv().await } => (None, Some(idle)),
+                    else => return,
+                };
+                cursor += 1;
+                let frame = proto::ProviderIdleFrame { cursor, wake, idle };
+                let Ok(value) = serde_json::to_value(&frame) else {
+                    continue;
+                };
+                {
+                    let mut kept = recent.lock().unwrap_or_else(|e| e.into_inner());
+                    kept.push_back((cursor, value.clone()));
+                    while kept.len() > IDLE_REPLAY {
+                        kept.pop_front();
+                    }
+                }
+                let _ = frames.send(value);
+            }
+        });
+        feed
+    }
+
+    /// The frames kept after `since` (none without it: a new consumer starts from now).
+    fn held_after(&self, since: Option<u64>) -> Vec<(u64, Value)> {
+        let Some(since) = since else {
+            return Vec::new();
+        };
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(cursor, _)| *cursor > since)
+            .cloned()
+            .collect()
+    }
 }
 
 struct SessionState {
@@ -166,7 +236,67 @@ impl Agentd {
                 streams: HashMap::new(),
                 last_activity: Instant::now(),
             }),
+            idle: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// The idle feed, started on the first `provider.idle` stream: it takes the workspace's
+    /// wakes and idle events, which wait in their channels until then.
+    fn idle_feed(&self) -> &IdleFeed {
+        self.idle.get_or_init(|| {
+            IdleFeed::start(
+                self.workspace.provider_wakes(),
+                self.workspace.provider_idle_events(),
+            )
+        })
+    }
+
+    /// `provider.idle`: the frames held after `since`, then each new one.
+    fn open_idle(self: &Arc<Self>, opener: &Opener, args: Value) -> OpResult {
+        // No arguments (`null`), or `{since}`.
+        let args: proto::ProviderIdleArgs = if args.is_null() {
+            proto::ProviderIdleArgs::default()
+        } else {
+            parse(&args)?
+        };
+        let feed = self.idle_feed();
+        // Subscribed before reading what is held, so no frame falls between the two.
+        let mut live = feed.frames.subscribe();
+        let held = feed.held_after(args.since);
+        let id = self.register(opener.conn, op::PROVIDER_IDLE, None)?;
+        opener.opened(id);
+        let mut last = args.since.unwrap_or(0);
+        for (cursor, frame) in held {
+            last = cursor;
+            self.emit(id, StreamBody::Event(frame));
+        }
+        let this = self.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                match live.recv().await {
+                    Ok(frame) => {
+                        // Already sent from what was held.
+                        if frame["cursor"]
+                            .as_u64()
+                            .is_some_and(|cursor| cursor <= last)
+                        {
+                            continue;
+                        }
+                        if !this.emit(id, StreamBody::Event(frame)) {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        return this.end(id, EndReason::Gap, None)
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return this.end(id, EndReason::Done, None)
+                    }
+                }
+            }
+        });
+        self.set_task(id, task.abort_handle());
+        Ok(Value::Null)
     }
 
     /// The HTTP routes: a WebSocket upgrade at `/`.
@@ -349,6 +479,7 @@ impl Agentd {
                 self.open_bus(&opener, &op, Some(initial), events)
             }
             op::GIT_STACKED_ACTION => self.open_stacked_action(&opener, args),
+            op::PROVIDER_IDLE => self.open_idle(&opener, args),
             op::WATCH_VCS_STATUS | op::WATCH_VCS_BRANCH | op::WATCH_LOCAL_SERVERS => {
                 self.open_watch(&opener, &op, args)
             }
@@ -819,6 +950,7 @@ fn is_stream_op(op: &str) -> bool {
             | op::WATCH_LOCAL_SERVERS
             | op::GIT_STACKED_ACTION
             | op::CLONE_EVENTS
+            | op::PROVIDER_IDLE
     )
 }
 
@@ -924,9 +1056,52 @@ async fn call(workspace: &dyn Workspace, op: &str, args: &Value) -> OpResult {
         }
         op::DEVICE_CALL => proto::encode_routed(workspace.device(method()?, input).await),
         op::CLONE_CALL => proto::encode_routed(workspace.clone_call(method()?, input).await),
+        op::PROVIDER_RETIRE_WAKE => {
+            let wake: t3code_server::workspace::provider::ProviderWake = parse(args)?;
+            workspace.retire_provider_wake(&wake);
+            Ok(Value::Null)
+        }
         _ => Err(WireError::new(
             ErrorCode::UnknownOp,
             format!("unknown op: {op}"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod idle_feed_tests {
+    use super::*;
+    use t3code_server::workspace::provider::ProviderWake;
+
+    fn wake(token: u64) -> ProviderWake {
+        serde_json::from_value(json!({"driver": "claudeAgent", "appThreadId": "t1",
+            "nativeThreadId": "s1", "token": token}))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_idle_feed_numbers_frames_and_keeps_the_latest_for_a_resume() {
+        let (wakes, wakes_rx) = mpsc::unbounded_channel();
+        let (_events, events_rx) = mpsc::unbounded_channel();
+        let feed = IdleFeed::start(Some(wakes_rx), Some(events_rx));
+        let mut live = feed.frames.subscribe();
+        for token in 1..=IDLE_REPLAY as u64 + 2 {
+            wakes.send(wake(token)).unwrap();
+            let frame = live.recv().await.unwrap();
+            assert_eq!(frame["cursor"], token);
+            assert_eq!(frame["wake"]["token"], token);
+        }
+        // A new consumer starts from now; one that resumes gets what came after its cursor.
+        assert!(feed.held_after(None).is_empty());
+        let after: Vec<u64> = feed
+            .held_after(Some(IDLE_REPLAY as u64))
+            .iter()
+            .map(|(c, _)| *c)
+            .collect();
+        assert_eq!(after, [IDLE_REPLAY as u64 + 1, IDLE_REPLAY as u64 + 2]);
+        // Only the latest are kept: a cursor older than those resumes from the oldest kept.
+        let oldest = feed.held_after(Some(0));
+        assert_eq!(oldest.len(), IDLE_REPLAY);
+        assert_eq!(oldest[0].0, 3);
     }
 }

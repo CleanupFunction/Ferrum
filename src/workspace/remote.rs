@@ -74,6 +74,31 @@ struct Inner {
     device_events: broadcast::Sender<Value>,
     clone_events: broadcast::Sender<Value>,
     bus_frames: broadcast::Sender<BusFrame>,
+    /// What the workspace's providers report between turns (`provider.idle`), for the host
+    /// that takes them; the stream is asked for once one is taken.
+    idle: IdleChannels,
+}
+
+/// The `provider.idle` stream's wakes and idle events, each taken once.
+struct IdleChannels {
+    wakes: mpsc::UnboundedSender<crate::workspace::provider::ProviderWake>,
+    wakes_out: Mutex<Option<mpsc::UnboundedReceiver<crate::workspace::provider::ProviderWake>>>,
+    events: mpsc::UnboundedSender<crate::workspace::provider::ProviderIdleEvent>,
+    events_out:
+        Mutex<Option<mpsc::UnboundedReceiver<crate::workspace::provider::ProviderIdleEvent>>>,
+}
+
+impl Default for IdleChannels {
+    fn default() -> Self {
+        let (wakes, wakes_out) = mpsc::unbounded_channel();
+        let (events, events_out) = mpsc::unbounded_channel();
+        IdleChannels {
+            wakes,
+            wakes_out: Mutex::new(Some(wakes_out)),
+            events,
+            events_out: Mutex::new(Some(events_out)),
+        }
+    }
 }
 
 /// One event of a stream that stays open for as long as the connection
@@ -91,6 +116,10 @@ pub struct BusFrame {
 
 #[derive(Default)]
 struct State {
+    /// Whether a host took the provider wakes or idle events, so `provider.idle` is asked for.
+    idle_wanted: bool,
+    /// The last `provider.idle` frame received, which a reopened stream resumes after.
+    idle_cursor: Option<u64>,
     transport: Option<Arc<dyn Transport>>,
     /// Whether `hello` and `resume` have finished on this connection.
     ready: bool,
@@ -297,6 +326,7 @@ impl RemoteWorkspace {
                 device_events: broadcast::channel(128).0,
                 clone_events: broadcast::channel(128).0,
                 bus_frames: broadcast::channel(1024).0,
+                idle: IdleChannels::default(),
             }),
         }
     }
@@ -473,19 +503,21 @@ impl RemoteWorkspace {
     /// Reopen event streams that ended, close idle watches and forward turn
     /// cancellations. Hosts call this every few hundred milliseconds.
     pub async fn maintain(&self) {
-        let (reopen, idle, cancels) = {
+        let (reopen, idle, cancels, since) = {
             let mut state = self.lock();
             if !state.ready {
                 return;
             }
             let mut reopen = Vec::new();
-            for op in BUS_OPS {
+            let idle = state.idle_wanted.then_some(op::PROVIDER_IDLE);
+            for op in BUS_OPS.into_iter().chain(idle) {
                 let bus = state.buses.entry(op).or_default();
                 if *bus == Bus::Closed {
                     *bus = Bus::Opening;
                     reopen.push(op);
                 }
             }
+            let since = state.idle_cursor;
             let now = crate::platform::monotonic_ms();
             let mut idle = Vec::new();
             state.watches.retain(|_, watch| {
@@ -509,7 +541,7 @@ impl RemoteWorkspace {
                     Err(oneshot::error::TryRecvError::Closed) => false,
                 }
             });
-            (reopen, idle, cancels)
+            (reopen, idle, cancels, since)
         };
         for stream in idle {
             let _ = self
@@ -520,8 +552,14 @@ impl RemoteWorkspace {
             let _ = self.cancel_turn(stream).await;
         }
         for op in reopen {
+            // `provider.idle` resumes after the last frame it delivered.
+            let args = if op == op::PROVIDER_IDLE {
+                json!(proto::ProviderIdleArgs { since })
+            } else {
+                Value::Null
+            };
             let opened = self
-                .send_request(op, Value::Null, Some(Sink::new(SinkKind::Bus(op))), true)
+                .send_request(op, args, Some(Sink::new(SinkKind::Bus(op))), true)
                 .await;
             let mut state = self.lock();
             let bus = state.buses.entry(op).or_default();
@@ -806,6 +844,7 @@ fn deliver(inner: &Inner, state: &mut State, stream: u64, seq: u64, event: Value
         Some(SinkKind::Watch(key)) => Target::Watch(key.clone()),
     };
     match target {
+        Target::Bus(op::PROVIDER_IDLE) => deliver_idle(inner, state, event),
         Target::Bus(op) => {
             let _ = inner.bus_frames.send(BusFrame {
                 op,
@@ -823,6 +862,24 @@ fn deliver(inner: &Inner, state: &mut State, stream: u64, seq: u64, event: Value
                 watch.latest.send_replace(Some(reading));
             }
         }
+    }
+}
+
+/// A `provider.idle` frame: a wake or idle event for the host, after the last one delivered.
+fn deliver_idle(inner: &Inner, state: &mut State, event: Value) {
+    let Ok(frame) = serde_json::from_value::<proto::ProviderIdleFrame>(event) else {
+        tracing::warn!("ignoring a malformed provider.idle frame");
+        return;
+    };
+    if state.idle_cursor.is_some_and(|last| frame.cursor <= last) {
+        return;
+    }
+    state.idle_cursor = Some(frame.cursor);
+    if let Some(wake) = frame.wake {
+        let _ = inner.idle.wakes.send(wake);
+    }
+    if let Some(idle) = frame.idle {
+        let _ = inner.idle.events.send(idle);
     }
 }
 
@@ -899,6 +956,47 @@ fn end_sink(state: &mut State, sink: Sink, reason: EndReason) {
 }
 
 impl Workspace for RemoteWorkspace {
+    fn provider_wakes(
+        &self,
+    ) -> Option<mpsc::UnboundedReceiver<crate::workspace::provider::ProviderWake>> {
+        let taken = self
+            .inner
+            .idle
+            .wakes_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if taken.is_some() {
+            self.lock().idle_wanted = true;
+        }
+        taken
+    }
+    fn provider_idle_events(
+        &self,
+    ) -> Option<mpsc::UnboundedReceiver<crate::workspace::provider::ProviderIdleEvent>> {
+        let taken = self
+            .inner
+            .idle
+            .events_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if taken.is_some() {
+            self.lock().idle_wanted = true;
+        }
+        taken
+    }
+    /// Told to agentd without waiting; an agentd older than the op ignores it.
+    fn retire_provider_wake(&self, wake: &crate::workspace::provider::ProviderWake) {
+        let Some(transport) = self.lock().transport.clone() else {
+            return;
+        };
+        let _ = transport.send(proto::request_frame(&Request {
+            id: None,
+            op: op::PROVIDER_RETIRE_WAKE.into(),
+            args: json!(wake),
+        }));
+    }
     fn list_entries<'a>(&'a self, input: &'a Value) -> WorkspaceFuture<'a, Option<Reply>> {
         boxed(self.routed(op::FS_LIST_ENTRIES, input.clone(), "projects.listEntries"))
     }
@@ -1424,6 +1522,118 @@ mod tests {
         );
         assert_eq!(events.recv().await, Some(proto::interrupted_turn()));
         drop(cancel);
+    }
+
+    /// Connects `workspace`, answering the handshake and the event streams up to and
+    /// including `last`, the op left for the caller to answer; its request.
+    async fn connect_until(workspace: &RemoteWorkspace, queue: &Arc<Queue>, last: &str) -> Request {
+        let handshake = {
+            let workspace = workspace.clone();
+            let queue = queue.clone();
+            tokio::spawn(async move { workspace.connected(queue).await })
+        };
+        let hello = settle(queue).await;
+        answer(
+            workspace,
+            hello[0].id,
+            json!({"version": proto::VERSION, "epoch": 1, "root": "/", "streams": []}),
+        );
+        let resume = settle(queue).await;
+        answer(workspace, resume[0].id, json!({"missing": []}));
+        for stream in 10.. {
+            let opens = settle(queue).await;
+            if opens[0].op == last {
+                drop(handshake);
+                return opens[0].clone();
+            }
+            answer(workspace, opens[0].id, json!({"stream": stream}));
+        }
+        unreachable!()
+    }
+
+    #[tokio::test]
+    async fn provider_idle_is_asked_for_once_taken_and_resumes_after_its_cursor() {
+        let workspace = RemoteWorkspace::new(1, None);
+        let queue = Arc::new(Queue(Default::default()));
+        let mut wakes = workspace.provider_wakes().expect("the wakes");
+        let mut events = workspace.provider_idle_events().expect("the idle events");
+        assert!(workspace.provider_wakes().is_none(), "taken once");
+        let open = connect_until(&workspace, &queue, op::PROVIDER_IDLE).await;
+        assert_eq!(open.args, json!({}));
+        answer(&workspace, open.id, json!({"stream": 20}));
+        let wake = json!({"driver": "claudeAgent", "appThreadId": "t1",
+            "nativeThreadId": "s1", "token": 7});
+        let item = serde_json::to_value(crate::workspace::ProviderEvent::TurnItem {
+            item: crate::workspace::provider::ProviderItem::new("i1", "subagent", "running"),
+        })
+        .unwrap();
+        event(
+            &workspace,
+            20,
+            1,
+            StreamBody::Event(json!({"cursor": 1, "wake": wake})),
+        );
+        // A frame already delivered (as a replay can repeat one) is not delivered again.
+        event(
+            &workspace,
+            20,
+            2,
+            StreamBody::Event(json!({"cursor": 1, "wake": wake})),
+        );
+        event(
+            &workspace,
+            20,
+            3,
+            StreamBody::Event(json!({"cursor": 2, "idle": {"appThreadId": "t1", "event": item}})),
+        );
+        assert_eq!(wakes.recv().await.unwrap().token, 7);
+        assert!(wakes.try_recv().is_err());
+        assert_eq!(events.recv().await.unwrap().app_thread_id, "t1");
+        // The stream ends (agentd lagged): it is asked for again, after the last cursor.
+        event(
+            &workspace,
+            20,
+            4,
+            StreamBody::End(proto::StreamEnd {
+                reason: EndReason::Gap,
+                error: None,
+            }),
+        );
+        let maintain = {
+            let workspace = workspace.clone();
+            tokio::spawn(async move { workspace.maintain().await })
+        };
+        let reopened = settle(&queue).await;
+        assert_eq!(reopened[0].op, op::PROVIDER_IDLE);
+        assert_eq!(reopened[0].args, json!({"since": 2}));
+        answer(&workspace, reopened[0].id, json!({"stream": 21}));
+        maintain.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_idle_is_not_asked_for_until_taken_nor_again_from_an_older_agentd() {
+        // Not taken: nothing asks for the stream.
+        let untaken = RemoteWorkspace::new(1, None);
+        let queue = Arc::new(Queue(Default::default()));
+        let last = connect_until(&untaken, &queue, op::CLONE_EVENTS).await;
+        answer(&untaken, last.id, json!({"stream": 30}));
+        untaken.maintain().await;
+        assert!(take(&queue).iter().all(|r| r.op != op::PROVIDER_IDLE));
+        // Taken, from an agentd older than the op: unsupported, and not asked again.
+        let workspace = RemoteWorkspace::new(1, None);
+        let queue = Arc::new(Queue(Default::default()));
+        let _wakes = workspace.provider_wakes();
+        let open = connect_until(&workspace, &queue, op::PROVIDER_IDLE).await;
+        workspace.receive(proto::inbound_frame(&Inbound::Response(proto::Response {
+            id: open.id.unwrap(),
+            result: Err(WireError::new(
+                ErrorCode::UnknownOp,
+                "unknown op: provider.idle",
+            )),
+        })));
+        tokio::task::yield_now().await;
+        workspace.maintain().await;
+        assert!(take(&queue).iter().all(|r| r.op != op::PROVIDER_IDLE));
     }
 
     #[tokio::test]

@@ -118,6 +118,16 @@ pub mod op {
     /// each change.
     pub const CLONE_EVENTS: &str = "clone.events";
 
+    // provider.*
+    /// Stream, `{since?}`: what the providers this workspace keeps running between turns
+    /// report, each a [`ProviderIdleFrame`]: a wake that opens a continuation run, or an
+    /// event for a thread's latest run. With `since`, the frames after that cursor that
+    /// agentd still holds come first. An agentd older than this op answers `unknownOp`.
+    pub const PROVIDER_IDLE: &str = "provider.idle";
+    /// A [`crate::workspace::provider::ProviderWake`]: its continuation ended without
+    /// starting (`Workspace::retire_provider_wake`). No reply is needed.
+    pub const PROVIDER_RETIRE_WAKE: &str = "provider.retireWake";
+
     // term.*
     /// `{method, input}`: a `terminal.*` method.
     pub const TERM_CALL: &str = "term.call";
@@ -164,6 +174,27 @@ pub mod op {
     pub const DEVICE_CALL: &str = "device.call";
     /// Stream: the device state, then each new state.
     pub const DEVICE_EVENTS: &str = "device.events";
+}
+
+/// One frame of the `provider.idle` stream: its cursor, then a wake or an idle event. Unknown
+/// fields are ignored, so later kinds stay optional.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderIdleFrame {
+    /// Increases by one per frame for as long as agentd runs; `since` resumes after it.
+    pub cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<crate::workspace::provider::ProviderWake>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<crate::workspace::provider::ProviderIdleEvent>,
+}
+
+/// `provider.idle`'s arguments.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProviderIdleArgs {
+    /// Resume after this cursor: the frames agentd still holds after it come first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
 }
 
 /// A request from the server.
