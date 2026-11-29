@@ -2,26 +2,26 @@
 
 The parity suites list the checks known to differ from the pinned reference (`2e830d77`) in expected-failure files. Each entry fails CI if it starts passing, and is removed then. This page groups them, so it's clear which ones are Ferrum gaps worth fixing and who owns each one.
 
-Counts are as of `main` `b8545ca` (#413 removed five Muse `live content` entries), less the two delegation `live content` entries a queued run's `not_loaded` provider thread removed.
+Counts are as of `main` `b8545ca` (#413 removed five Muse `live content` entries), less the two delegation `live content` entries a queued run's `not_loaded` provider thread removed, plus the ten `claude delegate stop` race entries (#416).
 
 | File | Entries |
 | --- | --- |
-| [`scripts/client_thread_parity_xfail.json`](../scripts/client_thread_parity_xfail.json) | 86 |
+| [`scripts/client_thread_parity_xfail.json`](../scripts/client_thread_parity_xfail.json) | 96 |
 | [`scripts/provider_status_parity_xfail.json`](../scripts/provider_status_parity_xfail.json), [`scripts/client_rpc_parity_xfail.json`](../scripts/client_rpc_parity_xfail.json), [`scripts/shared_store_parity_xfail.json`](../scripts/shared_store_parity_xfail.json), [`scripts/parity_gaps.json`](../scripts/parity_gaps.json) | 0 |
 
-## Live provider turns (86 entries)
+## Live provider turns (96 entries)
 
 Most entries are on the strict `live` check, which compares the whole interleaved order of a live turn's events. That order also shows where each server's commit batches place one record's update among the others'. The `live content` check (#399) ignores that placement and compares each record's own transitions.
 
 | Group | Entries | What it means | Owner |
 | --- | --- | --- | --- |
-| Reference race | 36 | Marked `Racy:`. The reference itself varies (its provider commit batch #39502, reactors, timeouts); each entry gives its counts. Nothing to fix in Ferrum. | None |
+| Reference race | 46 | Marked `Racy:`. The reference itself varies (its provider commit batch #39502, reactors, timeouts); each entry gives its counts. Nothing to fix in Ferrum. | None |
 | Placement only | 28 | `live content` matches. Only where the provider session's and thread's updates land differs. The reference writes them as its adapter emits them, outside its provider commit batch, so their place among the batched snapshots is a race between the adapter and the batch (#412). | None |
 | Reference timing | 9 | Never seen matching, but what differs depends on the reference's timing: which lines one read of an ACP agent's output holds, when its text flush runs, whether its batch worker takes an item before its next state arrives, and where a thread update written outside the batch lands. Each entry says which. | None |
 | Real Ferrum gap | 4 | Ferrum does something the reference doesn't; see the table below. | Mostly delegation |
 | Intentional difference | 9 | A deliberate difference; see below. | None |
 
-**Reference race:** `claude delegate`, `claude delegate worktree` (agent mcp, live), `claude delegate remote cancel` (peer calls), `claude delegate followup` (live, orchestration.subscribeThread (live turn), missing delivery task status), `claude delegate live` (live, items), `codex delegate` (agent mcp, live), `codex delegate followup`, `codex thread tools` (live, linked pull request sync), `grok approval interrupted` (cli approvals), `claude plan mode`, `claude steer` (live, items, shape), `claude approval interrupted`, `claude auto-accept-edits`, `claude approval-required`, `opencode turn`, `opencode second turn`, `opencode steer`, `opencode2 interrupt`, `kiro turn`, `muse interrupt`, `codex native subagent wake`, `codex native subagent stop`, `claude native subagent background`, `claude delegate cancel`, `muse crash`, `claude delegate stop`, `claude approval`, `claude approval declined`.
+**Reference race:** `claude delegate`, `claude delegate worktree` (agent mcp, live), `claude delegate remote cancel` (peer calls), `claude delegate followup` (live, orchestration.subscribeThread (live turn), missing delivery task status), `claude delegate live` (live, items), `codex delegate` (agent mcp, live), `codex delegate followup`, `codex thread tools` (live, linked pull request sync), `grok approval interrupted` (cli approvals), `claude plan mode`, `claude steer` (live, items, shape), `claude approval interrupted`, `claude auto-accept-edits`, `claude approval-required`, `opencode turn`, `opencode second turn`, `opencode steer`, `opencode2 interrupt`, `kiro turn`, `muse interrupt`, `codex native subagent wake`, `codex native subagent stop`, `claude native subagent background`, `claude delegate cancel`, `muse crash`, `claude delegate stop` (live, and ten more checks in one rare divergent round: agent mcp, cli approvals, cli launch, items, live content, live kinds, nativeMetadata, providerThreads, shape, stopped checkpoints), `claude approval`, `claude approval declined`.
 
 **Placement only:** `pi failed turn`, `pi interrupt`, `pi second turn`, `pi steer`, `pi stop then resume`, `opencode approval`, `opencode approval declined`, `opencode approval for session`, `opencode failed turn`, `opencode2 approval`, `opencode2 approval declined`, `opencode2 approval for session`, `opencode2 question`, `opencode2 steer`, `opencode2 failed turn`, `muse turn`, `muse second turn`, `muse model and effort`, `muse effort unlisted`, `muse agent mcp`, `muse approval`, `muse approval always`, `muse auto`, `muse approval declined`, `muse steer`, `muse failed turn`, `muse usage limit`, `muse approval for session`.
 
