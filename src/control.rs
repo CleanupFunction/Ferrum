@@ -587,6 +587,35 @@ impl ControlPlane {
     }
 
     /// Pick up the turns of runs still running, or end them as failed.
+    /// Run what the workspace's providers start on their own between turns, as a native
+    /// server does: a provider's wake opens a continuation run on its thread, and what an
+    /// idle provider reports is recorded on the thread's latest run. This takes the
+    /// workspace's provider wakes and idle events, so the workspace asks agentd for its
+    /// `provider.idle` stream, and runs them on the host's runtime. A plane that never calls
+    /// this runs none (the default). Calling it again does nothing.
+    pub fn enable_provider_continuations(self: &Arc<Self>) {
+        let host = Arc::new(PlaneCommands {
+            plane: self.clone(),
+        });
+        if let Some(wakes) = self.host.workspace.provider_wakes() {
+            let runtime = self.host.runtime.clone();
+            self.host
+                .runtime
+                .spawn(Box::pin(crate::provider_continuation::run(
+                    host.clone(),
+                    wakes,
+                    move |task| runtime.spawn(task),
+                )));
+        }
+        if let Some(events) = self.host.workspace.provider_idle_events() {
+            self.host
+                .runtime
+                .spawn(Box::pin(crate::provider_continuation::record_idle(
+                    host, events,
+                )));
+        }
+    }
+
     fn resume_turns(self: &Arc<Self>) {
         let running = crate::turn::running_runs(&self.store_now());
         let mut kept = std::collections::HashSet::new();
@@ -2128,6 +2157,30 @@ mod tests {
 
     fn send(plane: &Arc<ControlPlane>, connection: &mut Connection, frame: Value) -> Vec<Value> {
         parse(now(plane.on_message(connection, &frame.to_string())))
+    }
+
+    #[test]
+    fn provider_continuations_are_off_unless_enabled() {
+        let open = || {
+            let runtime = Arc::new(ManualRuntime::default());
+            ControlPlane::open(
+                config(),
+                Arc::new(MemoryStore::new()),
+                Box::new(MemoryLog::default()),
+                host(&runtime),
+            )
+            .unwrap()
+        };
+        // Not enabled: the workspace's wakes and idle events are left alone, so agentd is
+        // never asked for `provider.idle`.
+        let off = open();
+        assert!(off.host.workspace.provider_wakes().is_some());
+        // Enabled: the plane takes them; enabling again changes nothing.
+        let on = open();
+        on.enable_provider_continuations();
+        on.enable_provider_continuations();
+        assert!(on.host.workspace.provider_wakes().is_none());
+        assert!(on.host.workspace.provider_idle_events().is_none());
     }
 
     #[test]

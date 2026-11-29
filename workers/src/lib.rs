@@ -145,6 +145,14 @@ impl DurableObject for T3EnvironmentDO {
             },
         )
         .expect("open control plane");
+        // Off unless the deployment sets T3_PROVIDER_CONTINUATIONS to "1". This Durable
+        // Object connects no workspace yet, so it would have nothing to run.
+        if env
+            .var("T3_PROVIDER_CONTINUATIONS")
+            .is_ok_and(|value| value.to_string() == "1")
+        {
+            plane.enable_provider_continuations();
+        }
         assert!(
             plane.allows_client("remote"),
             "managed policy disallows remote clients"
