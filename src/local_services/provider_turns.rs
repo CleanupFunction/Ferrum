@@ -355,6 +355,12 @@ impl Sink {
                 // (A native subagent's child runs on, and reports when it ends.)
                 continue;
             }
+            // The reference's ACP adapter settles open tools only when its turn completes or is
+            // interrupted (`finalizeTurn`): a failed turn's stay running.
+            if end.status == TurnStatus::Failed && crate::workspace::provider::is_acp(&self.driver)
+            {
+                continue;
+            }
             item.status = closed.into();
             // The reference rebuilds an interrupted command without it.
             if end.status == TurnStatus::Interrupted {
