@@ -211,8 +211,8 @@ async fn sweep_where(
             if !only(id) || !releasable(control, thread, idle) {
                 continue;
             }
-            if thread.stored.as_ref().is_some_and(|s| s.is_planned()) {
-                planned.push(id.clone());
+            if let Some(stored) = thread.stored.as_ref().filter(|s| s.is_planned()) {
+                planned.push((id.clone(), stored.clone()));
             } else {
                 read.push(id.clone());
             }
@@ -223,12 +223,23 @@ async fn sweep_where(
         return Released::default();
     }
     // A planned projection goes back only when the database holds it: read
-    // its rows again, outside any lock, and compare under the write lock.
+    // its rows again and compare them with the projection held then, off the
+    // runtime and outside any lock (a long thread takes a second to read and
+    // as long to compare), and release it under the write lock only if it is
+    // still that projection.
     let mut reread = Vec::new();
     if let Some(source) = source.as_ref() {
-        for id in planned {
-            match source.read_both(&id) {
-                Ok(Some((whole, slim))) => reread.push((id, whole, slim)),
+        for (id, held) in planned {
+            let read = crate::stored_projection::blocking(|| {
+                let (whole, slim) = source
+                    .read_both(&id)?
+                    .ok_or_else(|| anyhow::anyhow!("no row"))?;
+                let same = held.peek().is_some_and(|held| same_rows(held, &whole));
+                drop(whole);
+                anyhow::Ok(same.then_some(slim))
+            });
+            match read {
+                Ok(Some(slim)) => reread.push((id, held, slim)),
                 Ok(None) => {}
                 Err(error) => {
                     tracing::debug!(%error, thread_id = %id, "could not read a thread to release it");
@@ -256,20 +267,22 @@ async fn sweep_where(
         }
     }
     if let Some(source) = source {
-        for (id, whole, mut slim) in reread {
+        for (id, held, mut slim) in reread {
             let Some(thread) = store.threads.get(&id) else {
                 continue;
             };
             if !releasable(control, thread, idle) {
                 continue;
             }
-            let Some(stored) = thread.stored.as_ref() else {
-                continue;
-            };
-            // A commit since the read changed it, or the database differs.
-            if !stored.try_get().is_ok_and(|held| same_rows(held, &whole)) {
+            // A commit since the read changed it.
+            if !thread
+                .stored
+                .as_ref()
+                .is_some_and(|stored| stored.same(&held))
+            {
                 continue;
             }
+            drop(held);
             slim.keep_only_shell_records();
             let thread = store.threads.get_mut(&id).unwrap();
             thread.stored = Some(crate::stored_projection::Stored::lazy(
@@ -292,7 +305,8 @@ async fn sweep_where(
 /// changes: the database's copy is the current one.
 fn same_rows(held: &serde_json::Value, stored: &serde_json::Value) -> bool {
     use serde_json::Value;
-    let by_id = |records: &Value| -> Option<HashMap<String, Value>> {
+    // Records by id, borrowed: a long thread's records are not copied.
+    fn by_id(records: &serde_json::Value) -> Option<HashMap<String, &serde_json::Value>> {
         let records = records.as_array()?;
         Some(
             records
@@ -303,10 +317,10 @@ fn same_rows(held: &serde_json::Value, stored: &serde_json::Value) -> bool {
                             && id.ends_with(":shared")
                     })
                 })
-                .map(|record| (record["id"].to_string(), record.clone()))
+                .map(|record| (record["id"].to_string(), record))
                 .collect(),
         )
-    };
+    }
     let (Some(held_map), Some(stored_map)) = (held.as_object(), stored.as_object()) else {
         return false;
     };

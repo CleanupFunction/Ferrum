@@ -915,6 +915,28 @@ fn by_settled(host: &Host) -> (Vec<String>, Vec<String>) {
     )
 }
 
+/// The idle sweep's own look at a planned projection (re-reading it to compare)
+/// is no use of it: a thread idle for the sweep's time is released, where a
+/// look that counted as a use kept it whole for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sweep_releases_a_planned_thread_idle_for_its_time() {
+    let (home, conn) = seeded(24);
+    let host = host(home.path(), &conn);
+    let (settled, _) = by_settled(&host);
+    let id = &settled[0];
+    dispatch(
+        &host,
+        json!({"type": "thread.metadata.update", "commandId": "c:idle", "threadId": id, "title": "Idle"}),
+    )
+    .await;
+    assert!(!partial(&host, id));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let idle = std::time::Duration::from_millis(200);
+    let released = crate::projection_eviction::sweep(&host.control, idle).await;
+    assert_eq!(released.planned, 1, "{released:?}");
+    assert!(partial(&host, id));
+}
+
 /// A thread released while idle (`projection_eviction`) goes back to its
 /// slim records. A later write reads it whole again before planning, and
 /// loses no row: the database changes exactly as on a server that never
