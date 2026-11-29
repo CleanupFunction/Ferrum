@@ -391,6 +391,29 @@ impl Stored {
         }
     }
 
+    /// The whole projection when it is in memory, without reading it and
+    /// without counting as a use (the idle sweep's look must not keep the
+    /// thread from going idle).
+    pub(crate) fn peek(&self) -> Option<&Value> {
+        match &self.0 {
+            Repr::Whole(projection) => Some(projection),
+            Repr::Layered(layered) => layered.whole().ok(),
+            Repr::Lazy(lazy) => lazy.whole.get().map(|whole| &**whole),
+        }
+    }
+
+    /// Whether `other` holds this very projection (one `Arc`): no commit has
+    /// changed or replaced it since `other` was cloned from it, as changing a
+    /// shared one copies it first.
+    pub(crate) fn same(&self, other: &Stored) -> bool {
+        match (&self.0, &other.0) {
+            (Repr::Whole(a), Repr::Whole(b)) => Arc::ptr_eq(a, b),
+            (Repr::Lazy(a), Repr::Lazy(b)) => Arc::ptr_eq(a, b),
+            (Repr::Layered(a), Repr::Layered(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// Whether this is a projection a commit planned (not one read lazily).
     pub(crate) fn is_planned(&self) -> bool {
         matches!(self.0, Repr::Whole(_) | Repr::Layered(_))
@@ -418,6 +441,28 @@ pub(crate) struct SlimView<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The idle sweep releases a planned projection only while it is the one
+    /// it compared: a commit since then changes it in place, which copies a
+    /// projection the sweep still holds.
+    #[test]
+    fn a_commit_makes_a_held_projection_another_one() {
+        let mut stored = Stored::whole(serde_json::json!({"thread": {"id": "t"}, "nodes": []}));
+        let held = stored.clone();
+        assert!(stored.same(&held));
+        stored.make_mut()["nodes"] = serde_json::json!([{"id": "n"}]);
+        assert!(!stored.same(&held));
+        assert_eq!(held.get()["nodes"], serde_json::json!([]));
+    }
+
+    /// The sweep's look at a projection is no use of it.
+    #[test]
+    fn peeking_is_no_use() {
+        let stored = Stored::whole(serde_json::json!({"thread": {"id": "t"}}));
+        stored.1.store(0, Ordering::Relaxed);
+        assert!(stored.clone().peek().is_some());
+        assert_eq!(stored.1.load(Ordering::Relaxed), 0);
+    }
     use std::sync::atomic::AtomicUsize;
 
     /// A slow database: counts its reads, each taking a while.
