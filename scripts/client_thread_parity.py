@@ -442,6 +442,7 @@ PROVIDER_SCENARIOS = [
      "steer": {"text": "Also print the date", "ack": "Steered: printing the date too"}},
     # A model error fails the turn with Pi's message.
     {"name": "pi failed turn", "instance": "pi", "enable": "pi", "model": "default", "scenario": "pi_failed.json"},
+    {"name": "pi failed turn with a running tool", "instance": "pi", "enable": "pi", "model": "default", "scenario": "pi_failed_tool.json"},
     {"name": "pi missing", "instance": "pi", "enable": "pi", "model": "default", "scenario": None},
     # OpenCode 1.x on an `opencode serve` of the session's own: T3's MCP server is registered, the
     # prompt goes to `prompt_async` and the event stream carries reasoning, a command, an edit and
@@ -464,6 +465,7 @@ PROVIDER_SCENARIOS = [
      "steer": {"text": "Also print the date", "ack": "Steered: printing the date too"}},
     # A provider error fails the turn with its message (a 429 is a usage limit).
     {"name": "opencode failed turn", "instance": "opencode", "enable": "opencode", "model": "anthropic/claude-opus-5-5", "scenario": "opencode_failed.json"},
+    {"name": "opencode failed turn with a running tool", "instance": "opencode", "enable": "opencode", "model": "anthropic/claude-opus-5-5", "scenario": "opencode_failed_tool.json"},
     {"name": "opencode missing", "instance": "opencode", "enable": "opencode", "model": "anthropic/claude-opus-5-5", "scenario": None},
     # Antigravity's `agy acp`: the prepared profile's environment, eager sign-in, its session's
     # modes, its command shapes (`CommandLine`, `combinedOutput`) and the reply.
@@ -536,6 +538,7 @@ PROVIDER_SCENARIOS = [
      "steer": {"text": "Also print the date", "ack": "Steered: printing the date too"}},
     # A provider error fails the turn with its message (a rate limit is a usage limit); the session stays ready.
     {"name": "opencode2 failed turn", "instance": "opencode", "enable": "opencode", "model": "anthropic/claude-opus-5-5", "scenario": "opencode2_failed.json"},
+    {"name": "opencode2 failed turn with a running tool", "instance": "opencode", "enable": "opencode", "model": "anthropic/claude-opus-5-5", "scenario": "opencode2_failed_tool.json"},
     # Kiro's `kiro-cli acp` (V3): its hooks opt-in, Kiro's default model kept (no option writes in
     # Full access), its cloud-config call dropped, and its outputs (`rawOutput.message`).
     {"name": "kiro turn", "instance": "kiro", "enable": "kiro", "model": "default", "scenario": "kiro_turn.json"},
@@ -647,6 +650,8 @@ PROVIDER_SCENARIOS = [
      "steer": {"text": "Also print the date", "ack": "Steered: printing the date too"}, "statusBeforeTurn": True},
     {"name": "muse failed turn", "instance": "muse", "enable": "muse", "model": "default",
      "scenario": "muse_failed.json", "statusBeforeTurn": True},
+    {"name": "muse failed turn with a running tool", "instance": "muse", "enable": "muse", "model": "default",
+     "scenario": "muse_failed_tool.json", "statusBeforeTurn": True},
     # A 429 refusal with its quota: a usage limit, with when it resets.
     {"name": "muse usage limit", "instance": "muse", "enable": "muse", "model": "default",
      "scenario": "muse_usage_limit.json", "statusBeforeTurn": True},

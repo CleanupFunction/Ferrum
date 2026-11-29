@@ -238,5 +238,17 @@
   },
   "claude failed turn with a running tool": {
     "live": "Rust reports the usage of the assistant message that starts the Bash call as a second running provider-turn.updated, before the call fails; the reference does not report it there. The items (the command ends failed with the turn, as the reference's Claude adapter fails open tools), the messages and the record of each item match (4 of 4 local runs)."
+  },
+  "pi failed turn with a running tool": {
+    "live": "Only the provider session's position differs: with every provider-session.updated left out, both streams match (3 of 3 pinned rounds on main). The reference writes a session update as soon as its adapter emits it, outside its provider commit batch, so where it lands among the snapshots depends on a race between the adapter and the batch's snapshot writes; there is no fixed order to match. \"live content\" (#399) checks the session's transitions, and they match."
+  },
+  "opencode failed turn with a running tool": {
+    "live": "Only the provider session's position differs: with every provider-session.updated left out, both streams match (3 of 3 pinned rounds on main). The reference writes a session update as soon as its adapter emits it, outside its provider commit batch, so where it lands among the snapshots depends on a race between the adapter and the batch's snapshot writes; there is no fixed order to match. \"live content\" (#399) checks the session's transitions, and they match."
+  },
+  "opencode2 failed turn with a running tool": {
+    "live": "Only the provider session's position differs: with every provider-session.updated left out, both streams match (3 of 3 pinned rounds on main). The reference writes a session update as soon as its adapter emits it, outside its provider commit batch, so where it lands among the snapshots depends on a race between the adapter and the batch's snapshot writes; there is no fixed order to match. \"live content\" (#399) checks the session's transitions, and they match."
+  },
+  "muse failed turn with a running tool": {
+    "live": "The reference persists the session's ready update independently of the turn stream. For this short failed turn it publishes ready between the running turn and the active thread. Ferrum reports the active thread at admission and ready when the adapter reports the failure."
   }
 }
