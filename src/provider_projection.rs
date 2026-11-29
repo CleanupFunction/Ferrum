@@ -1382,7 +1382,8 @@ impl Thread {
         }
         // OpenCode 1.x also reports its session waiting while a request of the running turn is
         // open, and running again once none is (`updateProviderSession`).
-        if opencode
+        // So does Muse (`showRequest`, then running again once answered).
+        if (opencode || muse)
             && waiting
             && stopped.is_none()
             && !crashed
@@ -3508,13 +3509,22 @@ mod tests {
     }
 
     #[test]
+    fn a_muse_session_waits_while_a_request_is_open() {
+        assert_session_waits("muse");
+    }
+
+    #[test]
     fn an_opencode_session_waits_while_a_request_is_open() {
+        assert_session_waits("opencode");
+    }
+
+    fn assert_session_waits(driver: &str) {
         let run_id = Uuid::new_v4();
         let mut live = thread(
             serde_json::from_value(json!({
-                "id": run_id, "thread_id": "t1", "provider": "opencode", "status": "running",
+                "id": run_id, "thread_id": "t1", "provider": driver, "status": "running",
                 "started_at": 1, "finished_at": null, "error": null, "user_message_id": null,
-                "driver": "opencode"
+                "driver": driver
             }))
             .unwrap(),
         );
@@ -3522,7 +3532,7 @@ mod tests {
         live.provider.apply(
             run_id,
             &ProviderEvent::ProviderThread {
-                driver: "opencode".into(),
+                driver: driver.into(),
                 native_thread_id: "ses_1".into(),
                 resumed: false,
                 model: None,
