@@ -784,13 +784,21 @@ impl ProviderState {
                     request.answers = answers.clone();
                 }
             }
-            ProviderEvent::RuntimeRequestDeliveryFailed { id } => {
+            ProviderEvent::RuntimeRequestDeliveryFailed { id, refused } => {
                 if let Some(request) = record
                     .requests
                     .iter_mut()
                     .find(|known| &known.request.id == id && known.delivery_failed_at.is_none())
                 {
                     request.delivery_failed_at = Some(at);
+                    // A refused answer is not the request's: it waits on.
+                    if *refused && !request.confirmed && request.status == "resolved" {
+                        request.status = "pending";
+                        request.resolved_at = None;
+                        request.decision = None;
+                        request.feedback = None;
+                        request.answers = None;
+                    }
                     record.items.push(ItemRecord {
                         visible_text: None,
                         item: ProviderItem::new(
