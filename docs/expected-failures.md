@@ -16,8 +16,8 @@ Most entries are on the strict `live` check, which compares the whole interleave
 | Group | Entries | What it means | Owner |
 | --- | --- | --- | --- |
 | Reference race | 36 | Marked `Racy:`. The reference itself varies (its provider commit batch #39502, reactors, timeouts); each entry gives its counts. Nothing to fix in Ferrum. | None |
-| Placement only | 28 | `live content` matches. Only where the reference's batch places the provider session's and thread's updates differs: it writes the session's latest state in whichever batch commits next. | Performance (batcher) |
-| Batch coalescing | 9 | One side's batch merges a record's queued updates (an item streamed `running` then `completed` on one side, only `completed` on the other) or places a command's completion differently. | Performance (batcher) |
+| Placement only | 28 | `live content` matches. Only where the provider session's and thread's updates land differs. The reference writes them as its adapter emits them, outside its provider commit batch, so their place among the batched snapshots is a race between the adapter and the batch (#412). | None |
+| Reference timing | 9 | Never seen matching, but what differs depends on the reference's timing: which lines one read of an ACP agent's output holds, when its text flush runs, whether its batch worker takes an item before its next state arrives, and where a thread update written outside the batch lands. Each entry says which. | None |
 | Real Ferrum gap | 6 | Ferrum does something the reference doesn't; see the table below. | Mostly delegation |
 | Intentional difference | 9 | A deliberate difference; see below. | None |
 
@@ -25,7 +25,7 @@ Most entries are on the strict `live` check, which compares the whole interleave
 
 **Placement only:** `pi failed turn`, `pi interrupt`, `pi second turn`, `pi steer`, `pi stop then resume`, `opencode approval`, `opencode approval declined`, `opencode approval for session`, `opencode failed turn`, `opencode2 approval`, `opencode2 approval declined`, `opencode2 approval for session`, `opencode2 question`, `opencode2 steer`, `opencode2 failed turn`, `muse turn`, `muse second turn`, `muse model and effort`, `muse effort unlisted`, `muse agent mcp`, `muse approval`, `muse approval always`, `muse auto`, `muse approval declined`, `muse steer`, `muse failed turn`, `muse usage limit`, `muse approval for session`.
 
-**Batch coalescing:** `acp auto`, `grok steer`, `opencode2 turn`, `opencode2 second turn`, `kiro second turn`, `kiro approval`, `kiro approval declined`, `kiro approval for session`, `kiro auto`.
+**Reference timing:** `acp auto`, `grok steer`, `opencode2 turn`, `opencode2 second turn`, `kiro second turn`, `kiro approval`, `kiro approval declined`, `kiro approval for session`, `kiro auto`.
 
 ### Real Ferrum gaps
 
