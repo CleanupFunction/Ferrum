@@ -84,7 +84,7 @@ Ratios by commit for the last 10 runs, newest first. The [`perf-data` branch](ht
 
 ## Live trials on a real database
 
-CI measures fake workloads on a small database. Five times, Ferrum also took over from the reference for 40 minutes on a 33 GB production database with about 7,000 threads, with real desktop clients connected and real agent threads at work, while an acceptance suite drove it. Each trial sampled the server process every 2 seconds (CPU as % of one core, resident memory, and `GET /` timed against a 2 s timeout). The reference was sampled on the same machine just before each one.
+CI measures fake workloads on a small database. Six times, Ferrum also took over from the reference for 40 minutes on a 33 GB production database with about 7,000 threads, with real desktop clients connected and real agent threads at work, while an acceptance suite drove it. Each trial sampled the server process every 2 seconds (CPU as % of one core, resident memory, and `GET /` timed against a 2 s timeout). The reference was sampled on the same machine just before each one.
 
 | Trial | Fixes it had | CPU mean / p95 | RSS mean / max | `GET /` mean / max, failures | What it found |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -92,9 +92,12 @@ CI measures fake workloads on a small database. Five times, Ferrum also took ove
 | 2 | #311, #313, #316 | 1.97% / 8.5% | 1.19 / 2.18 GB | 1.4 ms / 1.2 s, 0 | Idle CPU fixed. |
 | 3 | as 2 | 12.3% / 63.5% | 2.47 / 5.15 GB | 11.3 ms / 2.0 s, 5 of 1,199 | A 10 s stall and a 5 GB peak while clients opened long threads: each caller read the thread again, on the runtime workers, under the store lock (#337). A delta to a long thread cost tens of milliseconds, copying the whole thread several times (#340). |
 | 4 | #337, #340 | 6.5% / 25.5% | 8.5 / 21.8 GB | 26.9 ms / 2.0 s, 13 of 1,053 | `t3_thread_list` across all projects read every thread whole before paging: 21.6 GB and a 5-minute stall of writes (#347). Every request now releases what it reads whole past 64 threads (#349). |
-| 5 | #347, #349 | **1.64% / 6.5%** | **0.77 / 1.22 GB** | **0.65 ms / 0.41 s, 0 of 1,200** | Eight unbounded thread lists over about 7,150 threads, alongside attachment sends, held. |
+| 5 | #347, #349 | 1.64% / 6.5% | 0.77 / 1.22 GB | 0.65 ms / 0.41 s, 0 of 1,200 | Eight unbounded thread lists over about 7,150 threads, alongside attachment sends, held. |
+| 130 | `main` at 60337dd: also #361–#364 (memory), #398, #403 (batching) | **1.51% / 5.5%** | **446 / 834 MiB** | **1.13 ms / 0.95 s, 0 of 1,200** | Against the reference at 0.1.13. Up to 39 client connections; the desktop app adopted Ferrum, and all 17 checks passed. RSS fell from 450 MiB in the first minute to 425 MiB in the last. The one outlier (0.95 s, and 834 MiB for one sample) was the idle sweep releasing a long thread a commit had made whole: it read and compared the thread under the store's write lock (#430). |
 
-The reference, on the same database just before each trial, averaged 1.3–6.7% of a core and 0.62–0.79 GB. In the fifth trial Ferrum used about a quarter of its CPU (1.6% against 6.7%), and its resident memory settled at 675 MB after the trial's peaks.
+Trial 130 is the 130th run of the trial loop. Most loop runs were short checks of a single change and aren't listed. The numbered trials before it are the 40-minute ones.
+
+The reference, on the same database just before each trial, averaged 1.3–6.7% of a core and 0.62–0.79 GB. In the fifth trial Ferrum used about a quarter of its CPU (1.6% against 6.7%), and its resident memory settled at 675 MB after the trial's peaks. Before trial 130 the reference (0.1.13) averaged 1.21% of a core and 520 MiB, so Ferrum's 446 MiB mean was below it.
 
 What each fix changed, as measured in its pull request:
 - #311: idle CPU on a copy of that database, with two clients, went from 87–91% to 1.3–1.4% of a core.
@@ -103,6 +106,20 @@ What each fix changed, as measured in its pull request:
 - #337: three clients opening the eight longest threads: the peak went from 3.1 to 1.9 GB, and the slowest `GET /` from 5 s (timed out) to 12 ms.
 - #340: a streamed delta to a 4.5 MB thread went from 87 ms to 1.9 ms.
 - #347 and #349: listing 2,000 lazily read threads went from 1.9 s and 472 MB to 111 ms and 1 MB.
+
+### Ferrum on the 0.1.13 ledger
+
+After that database moved to T3 0.1.13 (migration 119), Ferrum (`main` at de7ae3c) ran on a single-step online backup of it, a 33 GB copy, read-only on the source, in its own home with only `settings.json` beside it. It accepted the ledger and left it unchanged (119 migrations), and logged no warnings.
+
+| Measure | Ferrum |
+| --- | ---: |
+| start to listening / to the first RPC | 6.52 s / 6.62 s |
+| RSS after start-up | 933 MiB |
+| opening the 20 largest threads (396 MB of turn items), one after another | 4.5 s in all; median 0.05 s, slowest 1.01 s |
+| peak RSS while opening them | 1142 MiB |
+| RSS 60 s after the last one closed | 507 MiB |
+
+The drop to 507 MiB is the release of watched threads 30 s after the last watch (#361). The copy was deleted afterwards.
 
 ### Side by side on a copy of a real database
 
