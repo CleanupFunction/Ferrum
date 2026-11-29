@@ -3426,7 +3426,10 @@ async fn respond_provider_request<H: CommandHost>(
                 visible_text: None,
                 run_id,
                 thread_id: thread_id.to_owned(),
-                event: crate::workspace::ProviderEvent::RuntimeRequestDeliveryFailed { id: uuid },
+                event: crate::workspace::ProviderEvent::RuntimeRequestDeliveryFailed {
+                    id: uuid,
+                    refused: false,
+                },
                 position: None,
             })
             .await;

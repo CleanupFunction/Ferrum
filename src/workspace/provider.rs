@@ -598,7 +598,14 @@ pub enum ProviderEvent {
     /// The answer to a request could not be handed to its turn (it no
     /// longer runs in this workspace).
     #[serde(rename = "runtime_request.delivery_failed")]
-    RuntimeRequestDeliveryFailed { id: String },
+    RuntimeRequestDeliveryFailed {
+        id: String,
+        /// The provider refused the answer itself (Muse's card did not offer
+        /// that decision): the request still waits, without the answer.
+        /// Optional and omitted when false: a reader that predates it skips it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refused: bool,
+    },
     /// The CLI withdrew a request, or the turn stopped waiting for it:
     /// `status` is `cancelled`.
     #[serde(rename = "runtime_request.closed")]
