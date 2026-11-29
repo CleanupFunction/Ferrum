@@ -749,6 +749,8 @@ struct Stored {
 /// A waiting approval: Muse's request, as last updated, and its card.
 struct Waiting {
     approval: Value,
+    /// The decision delivered to Muse for it, once one was.
+    decided: Option<String>,
 }
 
 struct Turn<'a> {
@@ -1021,10 +1023,19 @@ impl<'a> Turn<'a> {
             .find(|(offered, _)| *offered == decision)
             .map(|(_, choice)| choice)
         else {
-            self.sink
-                .send(ProviderEvent::RuntimeRequestDeliveryFailed { id: response.id });
+            // As the reference refuses it (`decideApproval`): the answer is not
+            // recorded, and the request waits until Muse settles it.
+            self.sink.send(ProviderEvent::RuntimeRequestDeliveryFailed {
+                id: response.id,
+                refused: true,
+            });
             return None;
         };
+        // Recorded first, as the reference does: Muse can settle the approval
+        // before it acknowledges the command.
+        if let Some(waiting) = self.waiting.get_mut(&response.id) {
+            waiting.decided = Some(decision.to_owned());
+        }
         let decided = host
             .command(
                 "approval/decide",
@@ -1041,8 +1052,13 @@ impl<'a> Turn<'a> {
             }
             Err(error) => {
                 tracing::warn!(detail = %error.detail("approval/decide"), "Muse refused a decision");
-                self.sink
-                    .send(ProviderEvent::RuntimeRequestDeliveryFailed { id: response.id });
+                if let Some(waiting) = self.waiting.get_mut(&response.id) {
+                    waiting.decided = None;
+                }
+                self.sink.send(ProviderEvent::RuntimeRequestDeliveryFailed {
+                    id: response.id,
+                    refused: false,
+                });
                 None
             }
             Ok(_) => None,
@@ -1157,8 +1173,30 @@ impl<'a> Turn<'a> {
             "approval/resolved" => {
                 if let Some(id) = params["approvalId"].as_str() {
                     self.settled.insert(id.to_owned());
+                    // Muse settled it: an answer it took is confirmed, and a request
+                    // no answer reached is resolved with Muse's own decision (its
+                    // `abort` is `cancel`), as the reference resolves it.
+                    let decision = params["decision"].as_str().and_then(|decision| {
+                        choice_decision(&json!({"decision": decision, "scope": "once"}))
+                    });
+                    let mut settled: Vec<(String, Option<String>)> = self
+                        .waiting
+                        .iter()
+                        .filter(|(_, waiting)| waiting.approval["approvalId"] == id)
+                        .map(|(request, waiting)| (request.clone(), waiting.decided.clone()))
+                        .collect();
+                    settled.sort();
                     self.waiting
                         .retain(|_, waiting| waiting.approval["approvalId"] != id);
+                    for (request, decided) in settled {
+                        self.sink.send(ProviderEvent::RuntimeRequestAnswered {
+                            id: request,
+                            confirmed: true,
+                            decision: decided.or_else(|| decision.map(str::to_owned)),
+                            feedback: None,
+                            answers: None,
+                        });
+                    }
                 }
             }
             "session/tokenUsage" => self.token_usage(params)?,
@@ -1196,6 +1234,8 @@ impl<'a> Turn<'a> {
             _ => "permission",
         };
         let mut open = super::requests::open(id, id, kind, &self.runtime_mode);
+        // Muse settles each approval itself (`approval/resolved`), after any answer.
+        open.reports_resolution = true;
         let prompt = ["command", "path", "host", "target"]
             .iter()
             .find_map(|key| subject[*key].as_str())
@@ -1208,6 +1248,7 @@ impl<'a> Turn<'a> {
             open.id.clone(),
             Waiting {
                 approval: params.clone(),
+                decided: None,
             },
         );
         self.sink

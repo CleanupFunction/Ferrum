@@ -1306,7 +1306,16 @@ impl Thread {
             });
         // OpenCode 2 reports its session waiting while a request of the
         // turn is open, and running again once none is (`setSessionStatus`).
-        let waiting = latest.is_some_and(|(_, record)| record.requests.iter().any(|r| r.pending()));
+        // Muse's session waits until Muse settles the request, after any answer.
+        let waiting = latest.is_some_and(|(_, record)| {
+            record.requests.iter().any(|r| {
+                r.pending()
+                    || (muse
+                        && r.request.reports_resolution
+                        && r.status == "resolved"
+                        && !r.confirmed)
+            })
+        });
         let capabilities: Value =
             serde_json::from_str(include_str!("provider_capabilities.json")).unwrap_or_default();
         let capabilities = match opencode2 {
@@ -3506,6 +3515,78 @@ mod tests {
             projection["providerTurns"][0]["nativeTurnRef"]["nativeId"],
             "msg_t3_turn_ses_1:a"
         );
+    }
+
+    #[test]
+    fn a_muse_request_refused_its_answer_waits_for_muse_to_settle_it() {
+        let run_id = Uuid::new_v4();
+        let mut live = thread(
+            serde_json::from_value(json!({
+                "id": run_id, "thread_id": "t1", "provider": "muse", "status": "running",
+                "started_at": 1, "finished_at": null, "error": null, "user_message_id": null,
+                "driver": "muse"
+            }))
+            .unwrap(),
+        );
+        live.provider.apply(
+            run_id,
+            &ProviderEvent::ProviderThread {
+                driver: "muse".into(),
+                native_thread_id: "ses_1".into(),
+                resumed: false,
+                model: None,
+                opencode2: None,
+                native_title: None,
+                native_updated_at: None,
+                context_usage: None,
+                session_started: None,
+            },
+            2,
+        );
+        let ProviderEvent::RuntimeRequestOpened { mut request } = opened("perm-1", "command")
+        else {
+            unreachable!()
+        };
+        request.reports_resolution = true;
+        live.provider
+            .apply(run_id, &ProviderEvent::RuntimeRequestOpened { request }, 3);
+        let answer = |confirmed, decision: &str| ProviderEvent::RuntimeRequestAnswered {
+            id: "perm-1".into(),
+            confirmed,
+            decision: Some(decision.into()),
+            feedback: None,
+            answers: None,
+        };
+        let state = |live: &Thread| {
+            let request = &live.provider_records().runtime_requests[0];
+            (
+                live.projection()["providerSessions"][0]["status"].clone(),
+                request["status"].clone(),
+                request["decision"].clone(),
+            )
+        };
+        // The user's answer is recorded, but Muse has not settled it: still waiting.
+        live.provider
+            .apply(run_id, &answer(false, "acceptForSession"), 4);
+        assert_eq!(state(&live).0, "waiting");
+        // Muse refuses it (its card did not offer it): it is not the request's.
+        live.provider.apply(
+            run_id,
+            &ProviderEvent::RuntimeRequestDeliveryFailed {
+                id: "perm-1".into(),
+                refused: true,
+            },
+            5,
+        );
+        assert_eq!(
+            state(&live),
+            (json!("waiting"), json!("pending"), Value::Null)
+        );
+        // Muse settles it with its abort: cancel.
+        live.provider.apply(run_id, &answer(true, "cancel"), 6);
+        let (session, status, decision) = state(&live);
+        assert_ne!(session, "waiting");
+        assert_eq!((status, decision), (json!("resolved"), json!("cancel")));
     }
 
     #[test]
