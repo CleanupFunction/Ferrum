@@ -755,6 +755,16 @@ impl Store {
                     if let Some(existing) =
                         t.runs.iter_mut().find(|candidate| candidate.id == run.id)
                     {
+                        // A queued run leaving the queue takes its provider thread not loaded
+                        // until its turn reports it (`startNextQueuedRun`), unless it errored.
+                        if existing.status == "queued" {
+                            if let Some(thread) = t.provider.thread.as_mut() {
+                                if thread.status != "error" {
+                                    thread.status = "not_loaded";
+                                    thread.updated_at = run.started_at;
+                                }
+                            }
+                        }
                         *existing = run.clone();
                     } else {
                         t.runs.push(run.clone());
@@ -1300,6 +1310,73 @@ mod tests {
             thread_events: None,
         });
         assert_eq!(store.threads["t1"].runs[0].finished_at, Some(7));
+    }
+
+    #[test]
+    fn a_queued_run_that_starts_takes_its_provider_thread_not_loaded() {
+        let (first, queued) = (Uuid::new_v4(), Uuid::new_v4());
+        let run = |id: Uuid, status: &str| -> Run {
+            serde_json::from_value(json!({"id": id, "thread_id": "t1", "provider": "default",
+                "status": status, "started_at": 1, "finished_at": null, "error": null}))
+            .expect("a run")
+        };
+        let mut store = Store::default();
+        let mut thread: Thread = serde_json::from_value(json!({
+            "id": "t1", "project_id": "p1", "title": "T", "cwd": "/w",
+            "status": "running", "messages": [], "runs": [], "created_at": 1,
+            "archived": false, "settled": false, "snoozed_until": null,
+            "pinned": false, "unread": false, "tags": []
+        }))
+        .expect("a thread");
+        thread.runs = vec![run(first, "completed"), run(queued, "queued")];
+        store.threads.insert("t1".into(), thread);
+        let commit = |store: &mut Store, at: u64, event: Event| {
+            store.apply_record(&ServerEvent {
+                id: at,
+                at,
+                event,
+                receipt: None,
+                thread_events: None,
+            });
+        };
+        commit(
+            &mut store,
+            2,
+            Event::RunProvider {
+                visible_text: None,
+                run_id: first,
+                thread_id: "t1".into(),
+                event: crate::workspace::ProviderEvent::ProviderThread {
+                    driver: crate::workspace::provider::CLAUDE_AGENT.into(),
+                    native_thread_id: "s1".into(),
+                    resumed: false,
+                    model: None,
+                    opencode2: None,
+                    native_title: None,
+                    native_updated_at: None,
+                    context_usage: None,
+                    session_started: None,
+                },
+                position: None,
+            },
+        );
+        let status = |store: &Store| {
+            store.threads["t1"]
+                .provider
+                .thread
+                .as_ref()
+                .map(|t| t.status)
+        };
+        assert_ne!(status(&store), Some("not_loaded"));
+        // A run started again (a resend) leaves it as it is.
+        let mut resent = run(first, "running");
+        resent.started_at = 3;
+        commit(&mut store, 3, Event::RunStarted(resent));
+        assert_ne!(status(&store), Some("not_loaded"));
+        let mut started = run(queued, "running");
+        started.started_at = 4;
+        commit(&mut store, 4, Event::RunStarted(started));
+        assert_eq!(status(&store), Some("not_loaded"));
     }
 
     #[test]

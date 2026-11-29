@@ -11,8 +11,7 @@
   },
   "claude delegate remote cancel": {
     "peer calls": "Racy: seen both matching and differing: when its wait there ends, a server's follower reads the thread's reply only if the cancel has not recorded the task's result yet (the reference races the wait with the task's result, `raceFirst(endedHere)`), so either server may skip that one t3_thread_read.",
-    "live": "#39502 (ProviderCommitBatch) combines queued snapshots, as in claude delegate live: the reference sends the steered delivery's card once with its message, where Rust also sends its pending and completed updates (two more turn-item.updated notification); Rust starts the run that answers it after the first turn's checkpoint is captured, where the reference's starts just before. The items, messages, runs and the answer's run match.",
-    "live content": "The reference's provider thread goes back to not_loaded before the run that takes the delegated result, then active and idle again (not_loaded, active, idle, not_loaded, active, idle); Rust's stays loaded (no second not_loaded)."
+    "live": "#39502 (ProviderCommitBatch) combines queued snapshots, as in claude delegate live: the reference sends the steered delivery's card once with its message, where Rust also sends its pending and completed updates (two more turn-item.updated notification); Rust starts the run that answers it after the first turn's checkpoint is captured, where the reference's starts just before. The items, messages, runs and the answer's run match."
   },
   "claude delegate remote stop": {
     "live": "The task's follower stops its thread there and records that (stoppedThere) in about the same time on both sides, but Rust captures the stopped run's checkpoint sooner, so that subagent.updated streams after the checkpoint and the run's end rather than before them (all 8 pinned local rounds). The task's interrupted result, the stop through the link and the thread match."
@@ -24,8 +23,7 @@
   },
   "claude delegate live": {
     "live": "Racy: matched in 4 of 12 pinned local runs. Otherwise the reference steers the delegated result into the parent's running Claude turn (#39528) and queues the follow-up run while that turn still runs, sending the delivery's card once with its message and the queued run before the turn ends, where Rust also sends the card's pending and completed steer updates and creates the follow-up run after the turn ends. Which way it goes depends on whether the result arrives before the turn's last item.",
-    "items": "Racy: in 1 of 10 pinned local rounds Rust steered the delegated result into the parent's running Claude turn, so its notification item came before the turn's assistant message, where the reference queued it as the follow-up run after the turn. Same race as the live entry: which happens depends on whether the result arrives before the turn's last item. Matched in the other rounds.",
-    "live content": "The reference's provider thread goes back to not_loaded before the run that takes the delegated result, then active and idle again (not_loaded, active, idle, not_loaded, active, idle); Rust's stays loaded (no second not_loaded)."
+    "items": "Racy: in 1 of 10 pinned local rounds Rust steered the delegated result into the parent's running Claude turn, so its notification item came before the turn's assistant message, where the reference queued it as the follow-up run after the turn. Same race as the live entry: which happens depends on whether the result arrives before the turn's last item. Matched in the other rounds."
   },
   "claude then codex": {
     "cli launch": "The reference's Claude Agent SDK sets CLAUDE_AGENT_SDK_VERSION in the server's own process environment whenever it starts a query (`process.env.CLAUDE_AGENT_SDK_VERSION = ...`), so with Claude Code installed beside Codex the Codex app-server it starts afterwards inherits it; Rust sets it only for the Claude Code CLI it starts."
