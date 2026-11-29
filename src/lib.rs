@@ -151,7 +151,6 @@ pub mod persistence;
 pub mod platform;
 mod projection_eviction;
 mod projection_shell;
-#[cfg(feature = "native")]
 mod provider_continuation;
 mod provider_projection;
 mod provider_state;

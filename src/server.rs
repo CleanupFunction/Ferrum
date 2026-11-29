@@ -1676,7 +1676,13 @@ where
     // What a provider's CLI does on its own between turns opens a
     // continuation run of its thread.
     if let Some(wakes) = state.workspace.provider_wakes() {
-        tokio::spawn(crate::provider_continuation::run(state.clone(), wakes));
+        tokio::spawn(crate::provider_continuation::run(
+            state.clone(),
+            wakes,
+            |task| {
+                tokio::spawn(task);
+            },
+        ));
     }
     // What it reports while no turn runs is recorded as it arrives.
     if let Some(events) = state.workspace.provider_idle_events() {

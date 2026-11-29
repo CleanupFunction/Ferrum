@@ -51,23 +51,27 @@ fn thread_lock(thread_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 /// Open a continuation for each wake the workspace reports, until it
 /// reports no more.
+///
+/// Each wake's continuation runs as its own task, started with `spawn` (the host's runtime:
+/// tokio on a native server, the Durable Object's on Workers).
 pub(crate) async fn run<H: CommandHost + 'static>(
     state: Arc<H>,
     mut wakes: mpsc::UnboundedReceiver<ProviderWake>,
+    spawn: impl Fn(crate::runtime::Task),
 ) {
     while let Some(wake) = wakes.recv().await {
         let state = state.clone();
         let lock = thread_lock(&wake.app_thread_id);
-        tokio::spawn(async move {
+        spawn(Box::pin(async move {
             let _held = lock.lock().await;
             dispatch(state, wake).await;
-        });
+        }));
     }
 }
 
 /// How long an idle stream's batch is busy after it commits (the reference's provider commit
 /// batch window, as `turn.rs`'s).
-const IDLE_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(20);
+const IDLE_BATCH_WINDOW_MS: u64 = 20;
 
 /// Record what idle provider CLIs report on their threads' latest runs, as it arrives, as the
 /// reference's adapter writes an idle session's events: a background subagent's child
@@ -79,7 +83,8 @@ pub(crate) async fn record_idle<H: CommandHost + 'static>(
     // Each thread's idle stream, as the reference's provider commit batch takes it: an idle
     // batch commits what comes first at once and is busy for its window; what comes
     // meanwhile has its turn item updates held for the thread's next provider event.
-    let mut busy_until: HashMap<String, std::time::Instant> = HashMap::new();
+    // Monotonic milliseconds (`platform::monotonic_ms`, which a wasm32 build also has).
+    let mut busy_until: HashMap<String, u64> = HashMap::new();
     while let Some(idle) = events.recv().await {
         // In order with the thread's continuations.
         let lock = thread_lock(&idle.app_thread_id);
@@ -115,14 +120,14 @@ pub(crate) async fn record_idle<H: CommandHost + 'static>(
             visible_text: None,
             position: None,
         };
-        let now = std::time::Instant::now();
+        let now = crate::platform::monotonic_ms();
         let busy = busy_until
             .get(&idle.app_thread_id)
             .is_some_and(|until| now < *until);
         let committed = if busy {
             state.commit_idle(event).await
         } else {
-            busy_until.insert(idle.app_thread_id.clone(), now + IDLE_BATCH_WINDOW);
+            busy_until.insert(idle.app_thread_id.clone(), now + IDLE_BATCH_WINDOW_MS);
             state.commit(event).await
         };
         if let Err(error) = committed {
