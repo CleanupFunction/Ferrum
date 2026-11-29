@@ -1175,7 +1175,17 @@ impl Thread {
             .or_else(|| first_run.map(|_| (self.cwd.clone(), 0)))
             .map(|(cwd, at)| {
                 let scope_run = first_run.and(self.runs.get(scope_turn as usize - 1));
-                (cwd, scope_run.map_or(at, |run| run.started_at))
+                // Prepared when its run was dispatched (`prepareRootRunScope`): a queued run
+                // that starts later keeps the time it was requested.
+                let requested = |run: &crate::Run| {
+                    self.messages
+                        .iter()
+                        .find(|message| Some(&message.id) == run.user_message_id.as_ref())
+                        .map_or(run.started_at, |message| {
+                            message.created_at.min(run.started_at)
+                        })
+                };
+                (cwd, scope_run.map_or(at, requested))
             });
         let checkpoint_scopes = scope_from
             .map(|(cwd, created_at)| {
@@ -2244,6 +2254,39 @@ mod stored_tests {
 #[cfg(test)]
 mod sender_note_tests {
     use super::*;
+
+    #[test]
+    fn a_queued_runs_scope_keeps_the_time_its_run_was_requested() {
+        let (first, queued) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let at = |seconds: u64| 1_795_000_000_000u64 + seconds * 1_000;
+        let mut thread: crate::Thread = serde_json::from_value(json!({
+            "id": "t1", "project_id": "p1", "title": "T", "cwd": "/w",
+            "status": "running", "created_at": at(1),
+            "archived": false, "settled": false, "snoozed_until": null,
+            "pinned": false, "unread": false, "tags": [],
+            "messages": [
+                {"id": "m1", "role": "user", "content": "hi", "created_at": at(1)},
+                {"id": "m2", "role": "user", "content": "next", "created_at": at(2)}],
+            "runs": [
+                {"id": first, "thread_id": "t1", "provider": "default", "status": "completed",
+                 "started_at": at(1), "finished_at": at(2), "error": null, "user_message_id": "m1",
+                 "driver": "claudeAgent"},
+                // Queued at 2 s, it started when the first run's checkpoint was in, at 5 s.
+                {"id": queued, "thread_id": "t1", "provider": "default", "status": "running",
+                 "started_at": at(5), "finished_at": null, "error": null, "user_message_id": "m2",
+                 "driver": "claudeAgent"}]
+        }))
+        .expect("a thread");
+        thread.checkpoints = vec![crate::CheckpointRecord {
+            turn_count: 0,
+            tree: "x".into(),
+            cwd: "/w".into(),
+            captured_at: at(0),
+            ready: true,
+        }];
+        let projection = thread.full_projection();
+        assert_eq!(projection["checkpointScopes"][0]["createdAt"], iso(at(2)));
+    }
 
     #[test]
     fn a_codex_subagents_wake_is_the_agents_message_and_a_link_answer_is_not() {

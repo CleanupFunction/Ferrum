@@ -17,21 +17,20 @@ Most entries are on the strict `live` check, which compares the whole interleave
 | --- | --- | --- | --- |
 | Reference race | 36 | Marked `Racy:`. The reference itself varies (its provider commit batch #39502, reactors, timeouts); each entry gives its counts. Nothing to fix in Ferrum. | None |
 | Placement only | 28 | `live content` matches. Only where the provider session's and thread's updates land differs. The reference writes them as its adapter emits them, outside its provider commit batch, so their place among the batched snapshots is a race between the adapter and the batch (#412). | None |
-| Reference timing | 9 | Never seen matching, but what differs depends on the reference's timing: which lines one read of an ACP agent's output holds, when its text flush runs, whether its batch worker takes an item before its next state arrives, and where a thread update written outside the batch lands. Each entry says which. | None |
-| Real Ferrum gap | 4 | Ferrum does something the reference doesn't; see the table below. | Mostly delegation |
+| Reference timing | 10 | Never seen matching, but what differs depends on the reference's timing: which lines one read of an ACP agent's output holds, when its text flush runs, whether its batch worker takes an item before its next state arrives, and where a thread update written outside the batch lands. Each entry says which. | None |
+| Real Ferrum gap | 3 | Ferrum does something the reference doesn't; see the table below. | Mostly delegation |
 | Intentional difference | 9 | A deliberate difference; see below. | None |
 
 **Reference race:** `claude delegate`, `claude delegate worktree` (agent mcp, live), `claude delegate remote cancel` (peer calls), `claude delegate followup` (live, orchestration.subscribeThread (live turn), missing delivery task status), `claude delegate live` (live, items), `codex delegate` (agent mcp, live), `codex delegate followup`, `codex thread tools` (live, linked pull request sync), `grok approval interrupted` (cli approvals), `claude plan mode`, `claude steer` (live, items, shape), `claude approval interrupted`, `claude auto-accept-edits`, `claude approval-required`, `opencode turn`, `opencode second turn`, `opencode steer`, `opencode2 interrupt`, `kiro turn`, `muse interrupt`, `codex native subagent wake`, `codex native subagent stop`, `claude native subagent background`, `claude delegate cancel`, `muse crash`, `claude delegate stop`, `claude approval`, `claude approval declined`.
 
 **Placement only:** `pi failed turn`, `pi interrupt`, `pi second turn`, `pi steer`, `pi stop then resume`, `opencode approval`, `opencode approval declined`, `opencode approval for session`, `opencode failed turn`, `opencode2 approval`, `opencode2 approval declined`, `opencode2 approval for session`, `opencode2 question`, `opencode2 steer`, `opencode2 failed turn`, `muse turn`, `muse second turn`, `muse model and effort`, `muse effort unlisted`, `muse agent mcp`, `muse approval`, `muse approval always`, `muse auto`, `muse approval declined`, `muse steer`, `muse failed turn`, `muse usage limit`, `muse approval for session`.
 
-**Reference timing:** `acp auto`, `grok steer`, `opencode2 turn`, `opencode2 second turn`, `kiro second turn`, `kiro approval`, `kiro approval declined`, `kiro approval for session`, `kiro auto`.
+**Reference timing:** `claude delegate remote cancel` (live), `acp auto`, `grok steer`, `opencode2 turn`, `opencode2 second turn`, `kiro second turn`, `kiro approval`, `kiro approval declined`, `kiro approval for session`, `kiro auto`.
 
 ### Real Ferrum gaps
 
 | Entry | Cause | Suggested owner |
 | --- | --- | --- |
-| `claude delegate remote cancel` (live) | Rust starts the run that answers the steered delivery after the first turn's checkpoint; the reference starts it just before. The delivery card's extra updates are batching. | Delegation |
 | `claude delegate remote stop` (live) | Rust captures the stopped run's checkpoint sooner, so the stopped task's `subagent.updated` streams after the checkpoint and the run's end. | Delegation |
 | `codex native subagent late stop` (live) | At a late child turn's stop, Rust writes the interrupted subagent's node before its record; the reference writes the record first. | Delegation |
 | `muse approval for session` (runtimeRequests) | Rust records the user's answer that Muse's card didn't offer (`acceptForSession`) as sent. The reference refuses it and records Muse's `cancel`. | Context handoff (provider requests) |
