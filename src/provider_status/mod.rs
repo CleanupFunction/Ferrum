@@ -181,6 +181,9 @@ pub(crate) struct ProviderStatus {
     /// models), which its checks keep.
     antigravity: Mutex<HashMap<String, antigravity::Session>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Each OpenCode instance's row as its last check made it, before a
+    /// watched catalog is laid over it (`enrichSnapshot`'s `enriched`).
+    checked: Mutex<HashMap<String, (Value, Value)>>,
     changes: tokio::sync::broadcast::Sender<()>,
     disabled: std::sync::atomic::AtomicBool,
 }
@@ -210,6 +213,7 @@ impl ProviderStatus {
             reset_credits: Default::default(),
             antigravity: Mutex::default(),
             locks: Mutex::default(),
+            checked: Mutex::default(),
             changes: tokio::sync::broadcast::channel(16).0,
             // Off until the server binary turns them on, so a test that
             // builds a server never runs the host's real provider CLIs.
@@ -585,6 +589,22 @@ async fn check_instance(
         }
     }
     row = apply_compatibility(row, &manifest);
+    if instance.driver == "opencode" {
+        // A catalog the OpenCode 2 watch read after the check is published
+        // with each later check, as the reference publishes the two together.
+        service
+            .checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                instance.id.clone(),
+                (instance.fingerprint.clone(), row.clone()),
+            );
+        if let Some(catalog) = service.opencode.watched_catalog(&instance.id) {
+            row = opencode::with_watched_catalog(row, &instance.config, &catalog);
+            row = apply_compatibility(row, &manifest);
+        }
+    }
     let unauthenticated = row["auth"]["status"] == "unauthenticated";
     service.publish(&instance.id, instance.fingerprint.clone(), row);
     if unauthenticated {
@@ -1137,6 +1157,7 @@ pub(crate) async fn run(state: Arc<AppState>) {
     // brings (the refresh is serialized and TTL-gated, so this only waits for
     // that fetch), as the reference's first checks do.
     let _ = tokio::time::timeout(Duration::from_secs(5), state.model_manifest.refresh()).await;
+    tokio::spawn(publish_watched_catalogs(state.clone()));
     let mut seen: HashMap<String, Value> = HashMap::new();
     let mut last_settings = Value::Null;
     let mut next_refresh: HashMap<String, tokio::time::Instant> = HashMap::new();
@@ -1299,6 +1320,42 @@ pub(crate) async fn run(state: Arc<AppState>) {
 
 /// `buildServerProvider` over the placeholder row: the draft's fields
 /// replace its status fields.
+/// Publishes each OpenCode instance's row again whenever its catalog watch
+/// reads a new catalog (or drops it): the last check's row with the catalog
+/// laid over it (`enrichSnapshot`), for the settings it was checked with.
+async fn publish_watched_catalogs(state: Arc<AppState>) {
+    let mut changes = state.provider_status.opencode.catalog_changes();
+    while let Some(instance_id) = changes.recv().await {
+        let service = &state.provider_status;
+        let Some((fingerprint, checked)) = service
+            .checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&instance_id)
+            .cloned()
+        else {
+            continue;
+        };
+        let Ok(settings) = state.settings.internal() else {
+            continue;
+        };
+        let Some(instance) = instances(&state, &settings)
+            .into_iter()
+            .find(|i| i.id == instance_id && i.fingerprint == fingerprint)
+        else {
+            continue;
+        };
+        let row = match service.opencode.watched_catalog(&instance_id) {
+            Some(catalog) => apply_compatibility(
+                opencode::with_watched_catalog(checked, &instance.config, &catalog),
+                &state.model_manifest.current(),
+            ),
+            None => checked,
+        };
+        service.publish(&instance_id, fingerprint, row);
+    }
+}
+
 fn draft_row(pending: &Value, draft: &Draft) -> Value {
     let mut row = pending.clone();
     let object = row.as_object_mut().unwrap();
