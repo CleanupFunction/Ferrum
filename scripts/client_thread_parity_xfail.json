@@ -235,5 +235,8 @@
   },
   "claude approval declined": {
     "live": "Racy: seen both matching and differing. After the approval request, the reference's Claude adapter reports the requested tool call again (turn-item.updated command_execution, running) once the stream it held back while the permission callback ran comes through; Rust always sends it there. In CI the reference sometimes left it out (claude approval on main 1094d4f, job 140922845968; claude approval declined on #375 cf3c622 and #397 095723e, passing on re-run), and in 2 of 5 local runs on main adc0e7c. Against 2e830d77 under taskset -c 0-3 with four busy loops, both servers sent the same sequence in 20 of 20 runs of each scenario."
+  },
+  "claude failed turn with a running tool": {
+    "live": "Rust reports the usage of the assistant message that starts the Bash call as a second running provider-turn.updated, before the call fails; the reference does not report it there. The items (the command ends failed with the turn, as the reference's Claude adapter fails open tools), the messages and the record of each item match (4 of 4 local runs)."
   }
 }

@@ -2413,10 +2413,13 @@ impl Thread {
         let background = driver == provider::CODEX && item.kind == "command_execution"
             // A native subagent keeps the status its own calls report.
             || item.kind == "subagent";
+        // The reference's ACP adapter settles open tools only when its turn completes or is
+        // interrupted (`finalizeTurn`): a failed turn leaves them running.
+        let acp = provider::is_acp(driver);
         let status = match (item.status.as_str(), ended) {
             ("pending" | "running" | "waiting", _) if cut.is_some() => "cancelled",
             ("running", Some(TurnStatus::Interrupted)) => "interrupted",
-            ("running", Some(TurnStatus::Failed)) => "failed",
+            ("running", Some(TurnStatus::Failed)) if !acp => "failed",
             ("running", Some(TurnStatus::Completed)) if !background => "completed",
             (status, _) => status,
         }
@@ -2432,7 +2435,10 @@ impl Thread {
             .or_else(|| item.fields.get("text").and_then(Value::as_str))
             .unwrap_or_default();
         let empty = text.is_empty();
-        if (item.kind == "assistant_message" && empty && (running || record.visible_text.is_some()))
+        // Nor does a failed turn's empty one show.
+        if (item.kind == "assistant_message"
+            && empty
+            && (running || status == "failed" || record.visible_text.is_some()))
             || (running && driver == provider::CODEX && item.kind == "file_change")
         {
             out.items.push((index, json!({ HIDDEN_ITEM: true })));

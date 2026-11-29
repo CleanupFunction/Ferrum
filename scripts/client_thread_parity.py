@@ -704,6 +704,13 @@ PROVIDER_SCENARIOS = [
     # A prompt Grok ends with an error fails the turn with Grok's own message.
     {"name": "grok failed turn", "instance": "grok", "enable": "grok", "model": "grok-build",
      "scenario": "grok_failed.json"},
+    # A turn that fails while its command still runs: the reference's ACP adapter settles open
+    # tools only on a completed or interrupted turn, so the command item stays running.
+    # A Claude turn that fails while its Bash call still runs.
+    {"name": "claude failed turn with a running tool", "instance": "claudeAgent", "model": "claude-opus-5-5",
+     "scenario": "claude_failed_tool.json"},
+    {"name": "grok failed turn with a running tool", "instance": "grok", "enable": "grok", "model": "grok-build",
+     "scenario": "grok_failed_tool.json"},
     # A bash command that exits 0 with no output Grok shows stays running (`normalizeXAiAcpToolCallState`),
     # so a stop once the turn is quiet ends it interrupted, not completed.
     {"name": "grok silent command", "instance": "grok", "enable": "grok", "model": "grok-build",
