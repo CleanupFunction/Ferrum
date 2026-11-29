@@ -44,6 +44,12 @@ Steps:
                              started on
   {"sendTogether": [...]}    write several protocol lines together so a control callback
                              and stream output are available in the same read
+  {"transcript": {"agent": "<task id>", "lines": [...]}}
+                             append the lines (filled as "send" frames are) to the
+                             Claude subagent transcript
+                             <config>/projects/fixture/<session>/subagents/agent-<id>.jsonl,
+                             where <config> is CLAUDE_CONFIG_DIR (from the working
+                             directory) or ~/.claude, as Claude Code writes a fork's
   {"stderr": "text"}         write a line to standard error
   {"sleep": seconds}                    (a tool call's end also waits "toolGap" seconds,
                                         0.5 unless the scenario sets it; see TOOL_GAP)
@@ -615,6 +621,14 @@ while index < len(steps) or resumes:
             time.sleep(TOOL_GAP)
         sys.stdout.write("".join(json.dumps(fill(frame)) + "\n" for frame in frames))
         sys.stdout.flush()
+    elif "transcript" in step:
+        spec = step["transcript"]
+        config = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        base = os.path.join(os.getcwd(), config) if config else os.path.expanduser("~/.claude")
+        folder = os.path.join(base, "projects", "fixture", str(fill("$session")), "subagents")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, f"agent-{spec['agent']}.jsonl"), "a") as handle:
+            handle.write("".join(json.dumps(fill(line)) + "\n" for line in spec["lines"]))
     elif "stderr" in step:
         sys.stderr.write(step["stderr"] + "\n")
         sys.stderr.flush()

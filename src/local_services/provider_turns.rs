@@ -11,6 +11,7 @@
 mod acp;
 mod claude;
 mod claude_background;
+mod claude_forks;
 mod claude_sessions;
 mod claude_subagents;
 mod codex;

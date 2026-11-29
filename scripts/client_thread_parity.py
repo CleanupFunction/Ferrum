@@ -302,6 +302,9 @@ PROVIDER_SCENARIOS = [
     # frames, which follow its task's end, name `forked-command-<skill>`; its report is its last reply.
     {"name": "claude forked skill", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_forked_skill.json", "children": True},
+    # The same fork with its transcript: shown while the fork runs, its report only there.
+    {"name": "claude forked skill transcript", "instance": "claudeAgent", "model": "claude-opus-5-5",
+     "scenario": "claude_forked_skill_transcript.json", "children": True},
     # The same with the child's own tool call: the child's command shows on its child thread.
     {"name": "claude native subagent tools", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_subagent_tools.json", "children": True},
