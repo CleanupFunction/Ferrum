@@ -60,7 +60,8 @@ def ready(url, process=None):
 @contextlib.contextmanager
 def launch(command, url, stop_timeout=5, **kwargs):
     """Runs a server for the `with` block. On leaving it the server is sent SIGTERM and given
-    `stop_timeout` seconds to shut down gracefully before SIGKILL."""
+    `stop_timeout` seconds to shut down gracefully before SIGKILL; with `stop_timeout=None` it is
+    killed at once (SIGKILL, no SIGTERM), as a crash or a forced swap leaves it."""
     if not command:
         ready(url)
         yield
@@ -71,6 +72,9 @@ def launch(command, url, stop_timeout=5, **kwargs):
         ready(url, process)
         yield
     finally:
+        if process.poll() is None and stop_timeout is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)
             try:
