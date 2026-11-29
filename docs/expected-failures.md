@@ -2,14 +2,14 @@
 
 The parity suites list the checks known to differ from the pinned reference (`2e830d77`) in expected-failure files. Each entry fails CI if it starts passing, and is removed then. This page groups them, so it's clear which ones are Ferrum gaps worth fixing and who owns each one.
 
-Counts are as of `main` `b8545ca` (#413 removed five Muse `live content` entries).
+Counts are as of `main` `b8545ca` (#413 removed five Muse `live content` entries), less the two delegation `live content` entries a queued run's `not_loaded` provider thread removed.
 
 | File | Entries |
 | --- | --- |
-| [`scripts/client_thread_parity_xfail.json`](../scripts/client_thread_parity_xfail.json) | 88 |
+| [`scripts/client_thread_parity_xfail.json`](../scripts/client_thread_parity_xfail.json) | 86 |
 | [`scripts/provider_status_parity_xfail.json`](../scripts/provider_status_parity_xfail.json), [`scripts/client_rpc_parity_xfail.json`](../scripts/client_rpc_parity_xfail.json), [`scripts/shared_store_parity_xfail.json`](../scripts/shared_store_parity_xfail.json), [`scripts/parity_gaps.json`](../scripts/parity_gaps.json) | 0 |
 
-## Live provider turns (88 entries)
+## Live provider turns (86 entries)
 
 Most entries are on the strict `live` check, which compares the whole interleaved order of a live turn's events. That order also shows where each server's commit batches place one record's update among the others'. The `live content` check (#399) ignores that placement and compares each record's own transitions.
 
@@ -18,7 +18,7 @@ Most entries are on the strict `live` check, which compares the whole interleave
 | Reference race | 36 | Marked `Racy:`. The reference itself varies (its provider commit batch #39502, reactors, timeouts); each entry gives its counts. Nothing to fix in Ferrum. | None |
 | Placement only | 28 | `live content` matches. Only where the provider session's and thread's updates land differs. The reference writes them as its adapter emits them, outside its provider commit batch, so their place among the batched snapshots is a race between the adapter and the batch (#412). | None |
 | Reference timing | 9 | Never seen matching, but what differs depends on the reference's timing: which lines one read of an ACP agent's output holds, when its text flush runs, whether its batch worker takes an item before its next state arrives, and where a thread update written outside the batch lands. Each entry says which. | None |
-| Real Ferrum gap | 6 | Ferrum does something the reference doesn't; see the table below. | Mostly delegation |
+| Real Ferrum gap | 4 | Ferrum does something the reference doesn't; see the table below. | Mostly delegation |
 | Intentional difference | 9 | A deliberate difference; see below. | None |
 
 **Reference race:** `claude delegate`, `claude delegate worktree` (agent mcp, live), `claude delegate remote cancel` (peer calls), `claude delegate followup` (live, orchestration.subscribeThread (live turn), missing delivery task status), `claude delegate live` (live, items), `codex delegate` (agent mcp, live), `codex delegate followup`, `codex thread tools` (live, linked pull request sync), `grok approval interrupted` (cli approvals), `claude plan mode`, `claude steer` (live, items, shape), `claude approval interrupted`, `claude auto-accept-edits`, `claude approval-required`, `opencode turn`, `opencode second turn`, `opencode steer`, `opencode2 interrupt`, `kiro turn`, `muse interrupt`, `codex native subagent wake`, `codex native subagent stop`, `claude native subagent background`, `claude delegate cancel`, `muse crash`, `claude delegate stop`, `claude approval`, `claude approval declined`.
@@ -31,7 +31,6 @@ Most entries are on the strict `live` check, which compares the whole interleave
 
 | Entry | Cause | Suggested owner |
 | --- | --- | --- |
-| `claude delegate live` (live content), `claude delegate remote cancel` (live content) | Rust doesn't mark the parent's provider thread `not_loaded` again before the run that takes the delegated result. | Delegation |
 | `claude delegate remote cancel` (live) | Rust starts the run that answers the steered delivery after the first turn's checkpoint; the reference starts it just before. The delivery card's extra updates are batching. | Delegation |
 | `claude delegate remote stop` (live) | Rust captures the stopped run's checkpoint sooner, so the stopped task's `subagent.updated` streams after the checkpoint and the run's end. | Delegation |
 | `codex native subagent late stop` (live) | At a late child turn's stop, Rust writes the interrupted subagent's node before its record; the reference writes the record first. | Delegation |
