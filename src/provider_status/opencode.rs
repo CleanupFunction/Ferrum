@@ -695,6 +695,261 @@ struct Running {
 pub(crate) struct Owners {
     servers: Arc<tokio::sync::Mutex<HashMap<String, Running>>>,
     probes: Arc<Mutex<HashMap<String, Probed>>>,
+    /// Each instance's OpenCode 2 catalog watch (`makeOpenCode2CatalogWatch`).
+    catalogs: Arc<Mutex<HashMap<String, CatalogWatch>>>,
+    /// Told the instance whose watched catalog changed or was dropped.
+    catalog_changes: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>>,
+}
+
+/// `makeOpenCode2CatalogWatch` for one instance: OpenCode 2 serves a startup
+/// snapshot of its model catalog until discovery ends, and only `model.updated`
+/// says when, so no wait proves a catalog complete. Beside each catalog read
+/// the watch follows the server's event stream (once per server) and reads the
+/// catalog again after each followed read and each change, while the stream
+/// lasts. Its reads borrow nothing, so a managed server still idles out.
+#[derive(Default)]
+struct CatalogWatch {
+    /// The server followed, while its event stream lasts.
+    server: Option<String>,
+    /// Which follow of a server this is: a watch task whose generation has
+    /// passed stops touching the watch.
+    generation: u64,
+    /// How the machine catalog is read, and what it last read.
+    machine: Option<WatchedCatalog>,
+    /// A read beside the watch's (`follow`): it reads again (at most one
+    /// waits, as the reference's sliding queue keeps one).
+    reads: Arc<tokio::sync::Notify>,
+    /// The newest machine catalog the watch read.
+    latest: Option<Vec<Value>>,
+}
+
+#[derive(Clone)]
+struct WatchedCatalog {
+    server: Server,
+    directory: Option<String>,
+    previous: Option<String>,
+}
+
+/// How long OpenCode's burst of events for one change takes to end.
+const CATALOG_DEBOUNCE: Duration = Duration::from_millis(250);
+
+impl Owners {
+    /// The instances whose watched catalog changed or was dropped, as they do.
+    pub(crate) fn catalog_changes(&self) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.catalog_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(sender);
+        receiver
+    }
+
+    /// The newest machine catalog `instance_id`'s watch read, if any.
+    pub(crate) fn watched_catalog(&self, instance_id: &str) -> Option<Vec<Value>> {
+        let catalogs = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+        catalogs.get(instance_id)?.latest.clone()
+    }
+
+    fn catalog_changed(&self, instance_id: &str) {
+        self.catalog_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|sender| sender.send(instance_id.to_owned()).is_ok());
+    }
+
+    /// `catalogWatch.follow` for the machine catalog, beside a read of it on
+    /// `server` (`directory` is the host's cwd, or none for an external server).
+    fn follow_catalog(
+        &self,
+        instance_id: &str,
+        server: &Server,
+        directory: Option<&str>,
+        env: &ProcessEnv,
+    ) {
+        let mut catalogs = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+        let watch = catalogs.entry(instance_id.to_owned()).or_default();
+        let started = watch.server.as_deref() != Some(server.url.as_str());
+        if started {
+            watch.server = Some(server.url.clone());
+            watch.generation += 1;
+            watch.machine = None;
+            watch.reads = Arc::default();
+        }
+        let previous = watch.machine.as_ref().and_then(|m| m.previous.clone());
+        watch.machine = Some(WatchedCatalog {
+            server: server.clone(),
+            directory: directory.map(str::to_owned),
+            previous,
+        });
+        watch.reads.notify_one();
+        if started {
+            let task = self.clone().watch_catalog(
+                instance_id.to_owned(),
+                watch.generation,
+                server.clone(),
+                watch.reads.clone(),
+                env.clone(),
+            );
+            tokio::spawn(task);
+        }
+    }
+
+    /// The machine catalog being watched, while `generation` is current.
+    fn watched_machine(&self, instance_id: &str, generation: u64) -> Option<WatchedCatalog> {
+        let catalogs = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+        let watch = catalogs.get(instance_id)?;
+        (watch.generation == generation)
+            .then(|| watch.machine.clone())
+            .flatten()
+    }
+
+    /// Keeps `catalog` as the newest machine catalog when it differs from
+    /// the last one read (an empty read changes nothing).
+    fn reread_into(&self, instance_id: &str, generation: u64, catalog: Vec<Value>) {
+        if catalog.is_empty() {
+            return;
+        }
+        let current = fingerprint(&catalog);
+        {
+            let mut catalogs = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(watch) = catalogs
+                .get_mut(instance_id)
+                .filter(|watch| watch.generation == generation)
+            else {
+                return;
+            };
+            let Some(machine) = watch.machine.as_mut() else {
+                return;
+            };
+            if machine.previous.as_deref() == Some(current.as_str()) {
+                return;
+            }
+            machine.previous = Some(current);
+            watch.latest = Some(catalog);
+        }
+        self.catalog_changed(instance_id);
+    }
+
+    async fn watch_catalog(
+        self,
+        instance_id: String,
+        generation: u64,
+        server: Server,
+        reads: Arc<tokio::sync::Notify>,
+        env: ProcessEnv,
+    ) {
+        match v2_events(&server).await {
+            Ok(mut events) => {
+                // A new server lists its startup snapshot first; nothing else
+                // reads it unless a check did.
+                if let Some(machine) = self.watched_machine(&instance_id, generation) {
+                    let settled =
+                        settled_catalog(&machine.server, machine.directory.as_deref(), &env)
+                            .await
+                            .unwrap_or_default();
+                    self.reread_into(&instance_id, generation, settled);
+                }
+                let model_updated = |event: &Value| event["type"] == "model.updated";
+                'watch: loop {
+                    tokio::select! {
+                        event = events.recv() => match event {
+                            Some(event) if model_updated(&event) => {}
+                            Some(_) => continue,
+                            None => break 'watch,
+                        },
+                        () = reads.notified() => {}
+                    }
+                    // One change arrives as a burst: read once it ends.
+                    let mut quiet = tokio::time::Instant::now() + CATALOG_DEBOUNCE;
+                    loop {
+                        tokio::select! {
+                            event = events.recv() => match event {
+                                Some(event) if model_updated(&event) => {
+                                    quiet = tokio::time::Instant::now() + CATALOG_DEBOUNCE;
+                                }
+                                Some(_) => {}
+                                None => break 'watch,
+                            },
+                            () = reads.notified() => {
+                                quiet = tokio::time::Instant::now() + CATALOG_DEBOUNCE;
+                            }
+                            () = tokio::time::sleep_until(quiet) => break,
+                        }
+                    }
+                    let Some(machine) = self.watched_machine(&instance_id, generation) else {
+                        break;
+                    };
+                    if let Some(catalog) = reread_catalog(&machine).await {
+                        self.reread_into(&instance_id, generation, catalog);
+                    }
+                }
+            }
+            // Unwatched, a catalog kept from an earlier server would override
+            // every later check.
+            Err(_) => {
+                let dropped = {
+                    let mut catalogs = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+                    catalogs
+                        .get_mut(&instance_id)
+                        .filter(|watch| watch.generation == generation)
+                        .and_then(|watch| watch.latest.take())
+                        .is_some()
+                };
+                if dropped {
+                    self.catalog_changed(&instance_id);
+                }
+            }
+        }
+        let mut catalogs = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(watch) = catalogs
+            .get_mut(&instance_id)
+            .filter(|watch| watch.generation == generation)
+        {
+            watch.server = None;
+        }
+    }
+}
+
+/// The watch's read of a catalog (`loadOpenCode2DirectoryCatalog`): retried
+/// three times a second apart, as a stopped server fails every read, and
+/// bounded, as nothing else bounds it.
+async fn reread_catalog(watched: &WatchedCatalog) -> Option<Vec<Value>> {
+    let read = async {
+        for attempt in 0..4 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if let Ok(models) =
+                read_v2_catalog_with(&watched.server, watched.directory.as_deref(), true).await
+            {
+                return Some(models.unwrap_or_default());
+            }
+        }
+        None
+    };
+    tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// `withOpenCode2Catalog`: a catalog the watch read after the check reports
+/// the health the check would have.
+pub(super) fn with_watched_catalog(mut row: Value, config: &Value, catalog: &[Value]) -> Value {
+    if row["version"].is_null() || row["status"] == "error" || row["status"] == "disabled" {
+        return row;
+    }
+    let version = row["version"].as_str().unwrap_or_default().to_owned();
+    let settings = Settings::of(config);
+    row["status"] = json!("ready");
+    row["auth"]["status"] = json!("authenticated");
+    row["message"] = json!(format!(
+        "OpenCode {version} lists {} model{}.",
+        catalog.len(),
+        if catalog.len() == 1 { "" } else { "s" }
+    ));
+    row["models"] = json!(v2_models(&settings.custom, catalog));
+    row
 }
 
 /// A borrow of a managed server ([`Owners::lend`]), given back when it is
@@ -1938,10 +2193,19 @@ async fn settled_folder_catalog(
     directory: &str,
     env: &ProcessEnv,
 ) -> Option<Vec<Value>> {
+    settled_catalog(server, Some(directory), env).await
+}
+
+/// `readSettledOpenCode2Catalog`: two agreeing reads, within the settle timeout.
+async fn settled_catalog(
+    server: &Server,
+    directory: Option<&str>,
+    env: &ProcessEnv,
+) -> Option<Vec<Value>> {
     let settle = async {
         let mut previous: Option<String> = None;
         loop {
-            let models = read_v2_catalog_with(server, Some(directory), true)
+            let models = read_v2_catalog_with(server, directory, true)
                 .await
                 .ok()?
                 .unwrap_or_default();
@@ -2246,8 +2510,11 @@ async fn check_v2(
 ) -> Draft {
     let directory = (!settings.external()).then_some(cwd);
     let latest: Arc<Mutex<Vec<Value>>> = Arc::default();
+    // The catalog watch follows the server beside the check's first read.
+    let followed = std::sync::atomic::AtomicBool::new(false);
     let read = || {
         let latest = latest.clone();
+        let followed = &followed;
         async move {
             let result = with_v2_connection(
                 owners,
@@ -2255,7 +2522,12 @@ async fn check_v2(
                 settings,
                 env,
                 cwd,
-                |server| async move { read_v2_catalog(&server, directory).await },
+                |server| async move {
+                    if !followed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        owners.follow_catalog(instance_id, &server, directory, env);
+                    }
+                    read_v2_catalog(&server, directory).await
+                },
             )
             .await;
             if let Ok(Some(models)) = &result {
@@ -3110,6 +3382,159 @@ async fn generate_v2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An OpenCode 2 server for the catalog watch: `/api/model` lists what
+    /// `models` holds, `/api/event` streams what `events` sends, and each
+    /// request's path is counted in `reads`.
+    #[cfg(feature = "native")]
+    async fn catalog_server(
+        models: Arc<Mutex<Vec<Value>>>,
+        events: tokio::sync::broadcast::Sender<String>,
+        reads: Arc<Mutex<Vec<String>>>,
+    ) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (models, events, reads) = (models.clone(), events.clone(), reads.clone());
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    let Ok(Some(request)) = lines.next_line().await else {
+                        return;
+                    };
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.is_empty() {
+                            break;
+                        }
+                    }
+                    let path = request.split(' ').nth(1).unwrap_or("").to_owned();
+                    let path = path.split('?').next().unwrap_or("").to_owned();
+                    reads.lock().unwrap().push(path.clone());
+                    if path == "/api/event" {
+                        let mut events = events.subscribe();
+                        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+                        if write.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        while let Ok(event) = events.recv().await {
+                            let frame = format!("data: {event}\n\n");
+                            if write.write_all(frame.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                        return;
+                    }
+                    let body = match path.as_str() {
+                        "/api/model" => json!({"data": *models.lock().unwrap()}),
+                        "/api/provider" => {
+                            json!({"data": [{"id": "anthropic", "name": "Anthropic"}]})
+                        }
+                        _ => json!({}),
+                    }
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = write.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    #[cfg(feature = "native")]
+    fn catalog_model(id: &str) -> Value {
+        json!({"id": id, "modelID": id, "providerID": "anthropic", "name": id,
+            "capabilities": {"tools": true, "input": ["text"], "output": ["text"]},
+            "variants": [], "time": {"released": 1767225600000_u64}, "cost": [],
+            "status": "active", "enabled": true, "limit": {"context": 1000, "output": 100}})
+    }
+
+    /// The catalog watch follows the server's events beside a read, settles
+    /// the startup catalog, and reads again once a burst of `model.updated`
+    /// ends, telling its listeners each time the catalog changed.
+    #[cfg(feature = "native")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_catalog_watch_reads_the_catalog_again_after_a_model_update() {
+        let models = Arc::new(Mutex::new(vec![catalog_model("a")]));
+        let (events, _keep) = tokio::sync::broadcast::channel(16);
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let url = catalog_server(models.clone(), events.clone(), reads.clone()).await;
+        let server = Server {
+            url,
+            password: None,
+            version: "2.2.6".into(),
+        };
+        let owners = Owners::default();
+        let mut changes = owners.catalog_changes();
+        owners.follow_catalog("oc", &server, None, &ProcessEnv::new());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), changes.recv())
+                .await
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("oc")
+        );
+        let ids = |owners: &Owners| -> Vec<String> {
+            owners
+                .watched_catalog("oc")
+                .unwrap_or_default()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(ids(&owners), ["a"]);
+        assert!(reads.lock().unwrap().contains(&"/api/event".to_owned()));
+        // A burst of updates is read once, after it ends.
+        *models.lock().unwrap() = vec![catalog_model("a"), catalog_model("b")];
+        let before = reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| *p == "/api/model")
+            .count();
+        for _ in 0..3 {
+            events
+                .send(json!({"type": "model.updated"}).to_string())
+                .unwrap();
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), changes.recv())
+                .await
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("oc")
+        );
+        assert_eq!(ids(&owners), ["a", "b"]);
+        let after = reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| *p == "/api/model")
+            .count();
+        assert_eq!(after - before, 1, "one read for the burst");
+        // Another server is followed again, from its own events.
+        let subscriptions = reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| *p == "/api/event")
+            .count();
+        owners.follow_catalog("oc", &server, None, &ProcessEnv::new());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let again = reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| *p == "/api/event")
+            .count();
+        assert_eq!(again, subscriptions, "one subscription per server");
+    }
 
     #[test]
     fn a_prompt_failure_is_worded_as_the_reference_words_it() {

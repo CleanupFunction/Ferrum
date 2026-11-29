@@ -7,8 +7,7 @@ Counts are as of `main` `b8545ca` (#413 removed five Muse `live content` entries
 | File | Entries |
 | --- | --- |
 | [`scripts/client_thread_parity_xfail.json`](../scripts/client_thread_parity_xfail.json) | 88 |
-| [`scripts/provider_status_parity_xfail.json`](../scripts/provider_status_parity_xfail.json) | 11 |
-| [`scripts/client_rpc_parity_xfail.json`](../scripts/client_rpc_parity_xfail.json), [`scripts/shared_store_parity_xfail.json`](../scripts/shared_store_parity_xfail.json), [`scripts/parity_gaps.json`](../scripts/parity_gaps.json) | 0 |
+| [`scripts/provider_status_parity_xfail.json`](../scripts/provider_status_parity_xfail.json), [`scripts/client_rpc_parity_xfail.json`](../scripts/client_rpc_parity_xfail.json), [`scripts/shared_store_parity_xfail.json`](../scripts/shared_store_parity_xfail.json), [`scripts/parity_gaps.json`](../scripts/parity_gaps.json) | 0 |
 
 ## Live provider turns (88 entries)
 
@@ -43,9 +42,9 @@ Most entries are on the strict `live` check, which compares the whole interleave
 - `claude then codex`, `codex then claude`, `codex then claude then codex` (cli launch): the reference's Claude Agent SDK sets `CLAUDE_AGENT_SDK_VERSION` in its own process environment, so a Codex app-server started afterwards inherits it. Rust sets it only for the Claude Code CLI it starts.
 - `antigravity auto-accept-edits read-only command` (items, live, live kinds, respondReply, runtimeRequests, live content): a user decision. In auto-accept-edits, Antigravity runs a plainly read-only command line without asking (see the README).
 
-## Provider status (11 entries)
+## Provider status (0 entries)
 
-All eleven entries are one real Ferrum gap, the OpenCode 2 `catalog event subscription`. The reference follows the OpenCode 2 event stream when it loads the model catalog, so later model updates refresh it. Ferrum watches events only during a turn or a folder scan. Suggested owner: whoever owns the OpenCode catalog (the repin work).
+The eleven OpenCode 2 `catalog event subscription` entries were removed when Ferrum gained the reference's catalog watch (`makeOpenCode2CatalogWatch`).
 
 ## Keeping this page current
 
