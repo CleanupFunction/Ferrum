@@ -122,6 +122,19 @@ connection (use WSS across networks). Probes and plain commands receive no
 credential. A host without a reachable MCP route can leave the endpoint
 unset.
 
+Call `ControlPlane::enable_provider_continuations` after `open` to run what the workspace's providers
+start on their own between turns, as a native server does: a Claude CLI's
+wake, or a Codex subagent that finishes after its parent's turn, opens a
+continuation run on its thread, and what an idle provider reports (a
+background subagent's child answering) is recorded on the thread's latest
+run. With it on, the plane asks agentd for its `provider.idle` stream (see
+[agentd.md](agentd.md)); an older agentd that does not know the op keeps the
+plane working without continuations. The tasks run on the host's runtime
+(`Runtime::spawn`), so a host whose runtime stops between requests only runs
+them while it is awake: a wake that arrives meanwhile waits in agentd for the
+next connection, up to the latest 256 frames. A plane that never calls it
+runs none. The Workers build calls it when `T3_PROVIDER_CONTINUATIONS=1`.
+
 The plane keeps the provider session ID and idle timestamp in its private
 documents. Its MCP signing key reproduces the bearer after a restart, so a
 provider still running in agentd can keep using its existing MCP session.
