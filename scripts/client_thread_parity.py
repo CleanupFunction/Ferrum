@@ -704,6 +704,10 @@ PROVIDER_SCENARIOS = [
     # A prompt Grok ends with an error fails the turn with Grok's own message.
     {"name": "grok failed turn", "instance": "grok", "enable": "grok", "model": "grok-build",
      "scenario": "grok_failed.json"},
+    # A bash command that exits 0 with no output Grok shows stays running (`normalizeXAiAcpToolCallState`),
+    # so a stop once the turn is quiet ends it interrupted, not completed.
+    {"name": "grok silent command", "instance": "grok", "enable": "grok", "model": "grok-build",
+     "scenario": "grok_silent_bash.json", "change": {"type": "thread.stop"}, "changeAfter": "quiet"},
     {"name": "grok missing", "instance": "grok", "enable": "grok", "model": "grok-build", "scenario": None},
     {"name": "claude turn", "instance": "claudeAgent", "model": "claude-opus-5-5", "scenario": "claude_turn.json"},
     # A second turn on the same server runs in the instance's shared app-server, on the thread it
