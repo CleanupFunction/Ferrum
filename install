@@ -49,6 +49,45 @@ class SwitchError(RuntimeError):
     pass
 
 
+# The service launcher's start guard (`MIN_SERVICE_START_FREE_BYTES` in the
+# reference's serviceLauncher.ts): the T3 home and the database's directory
+# need this much free space before a server starts there.
+MIN_SERVICE_START_FREE_BYTES = 64 * 1024**2
+
+
+def free_bytes(directory: Path) -> float:
+    """Free space for the user on ``directory``'s file system (`statfs`'s
+    ``bavail * bsize``), read from its nearest existing ancestor; unlimited
+    when it cannot be read, as the reference treats it."""
+    while True:
+        try:
+            stats = os.statvfs(directory)
+            return stats.f_bavail * stats.f_bsize
+        except FileNotFoundError:
+            if directory.parent == directory:
+                return float("inf")
+            directory = directory.parent
+        except OSError:
+            return float("inf")
+
+
+def disk_space_blocker(base_dir: Path) -> str | None:
+    """`serviceStartDiskSpaceBlocker`: why a server must not start in
+    ``base_dir`` for lack of free space, or None."""
+    database = base_dir / "userdata" / "statev2.sqlite"
+    try:
+        database = database.resolve()
+    except OSError:
+        pass
+    free = min(free_bytes(base_dir), free_bytes(database.parent))
+    if free < MIN_SERVICE_START_FREE_BYTES:
+        return (
+            f"T3 Code needs at least {MIN_SERVICE_START_FREE_BYTES} bytes free before starting the server; "
+            f"{int(free)} bytes available."
+        )
+    return None
+
+
 def fail(message: str) -> "NoReturn":
     raise SwitchError(message)
 
@@ -816,6 +855,11 @@ def rust_switch() -> None:
                 return
         fail(f"a previous switch is incomplete. Inspect {STATE_PATH} and run ./install --original")
     candidate = discover()
+    # Nothing is built or stopped when the Rust server could not start for
+    # lack of space (the reference's launcher waits instead of starting).
+    blocker = disk_space_blocker(Path(str(candidate["runtime_path"])).parent.parent)
+    if blocker:
+        fail(f"{blocker} Free up disk space and try again. The TypeScript server was not stopped.")
     build_rust()
     save_original(candidate)
     state = read_json(STATE_PATH)

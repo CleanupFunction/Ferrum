@@ -56,6 +56,7 @@ Safety notes:
 - Run `./install --status` first on an unfamiliar machine, and quit the T3 desktop app before switching its server.
 - Set `T3CODE_HOME` before running `./install` if your server uses a custom T3 home.
 - Refuses to act if it finds multiple live servers, a stale or incomplete runtime record, an unidentifiable background service, a desktop-managed server, or a missing original binary or working directory.
+- Refuses to switch, before building or stopping anything, when the T3 home or the database's directory has less than 64 MiB free, the floor the reference's service launcher keeps before it starts a server.
 
 ## Configuration
 
