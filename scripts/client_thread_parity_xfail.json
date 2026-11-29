@@ -14,7 +14,7 @@
     "live": "#39502 (ProviderCommitBatch) combines queued snapshots, as in claude delegate live: the reference sends the steered delivery's card once with its message, where Rust also sends its pending and completed updates (two more turn-item.updated notification) and its provider thread's update after them. The runs and their checkpoint scope (once each) match, and so, in 5 of 6 local rounds, does the order of the first turn's checkpoint against the answering run."
   },
   "claude delegate remote stop": {
-    "live": "The task's follower stops its thread there and records that (stoppedThere) in about the same time on both sides, but Rust captures the stopped run's checkpoint sooner, so that subagent.updated streams after the checkpoint and the run's end rather than before them (all 8 pinned local rounds). The task's interrupted result, the stop through the link and the thread match."
+    "live": "Timing: Ferrum captures the stopped run's checkpoint sooner than the reference, so the stopped task's subagent.updated (its stoppedThere) streams after the checkpoint and the run's end, where the reference's streams before them (all 8 pinned local rounds). Both sides stop the task there in about the same time (about 20 ms); Ferrum is not slowed down to match. The task's interrupted result, the stop through the link and the thread match."
   },
   "claude delegate followup": {
     "live": "Racy: the provider commit batch (#39502) decides by timing whether the first task's queued subagent updates commit together, and both sides vary: main's CI run 45294158798 saw the reference send one more subagent.updated after the task's context-transfer.created, and one of 8 pinned local rounds saw Rust send one more there. Matched in the other runs.",
