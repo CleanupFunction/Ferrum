@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""A thread launched in a new worktree from the client (orchestration.launchThread with
+workspaceStrategy {type: "worktree"}), as the desktop's "new worktree" send does, on the reference
+and on the Rust server, and both must answer the same.
+
+Each flow makes a project folder, launches a thread there with a first message to a fake Codex,
+and waits for its run to end. Compared: the launch's reply, the thread's worktree path (relative
+to the server's home) and branch, the run's workspace preparation and status, the folder the
+fake CLI ran in, and what is on disk at the worktree path (a Git worktree of the project on the
+named branch). All data is fake: temporary homes, local repositories and a fake CLI.
+
+Flows:
+- single repository: the project folder is a Git repository on `main`; the launch names
+  `baseRef: "main"` and `branch: "feature"`.
+- generated branch: the same, naming no branch: the worktree gets a temporary `t3/<hex>` one.
+- missing base: `baseRef` names no branch, tag or commit: refused, and no thread is made.
+- existing branch: the named branch already exists in the project: refused the same way.
+"""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+
+from client_thread_parity import FIXTURES, GIT_ISOLATION, write_fake_clis
+from link_request_parity import TIME, UUID, Server
+from parity_harness import PROVIDER_CLIS, RELAY_TOOLS, encode, http, isolated_git_env, path_without
+
+PROJECT = "project:launch"
+LAUNCHED = "thread:launched"
+
+
+def git(*args, cwd=None):
+    return subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **GIT_ISOLATION},  # parity-env: git, not a T3 server
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def repository(path, files=("README.md",)):
+    path.mkdir(parents=True, exist_ok=True)
+    git("init", "-qb", "main", str(path))
+    for name in files:
+        (path / name).write_text(f"{name} in {path.name}\n")
+    git("-C", str(path), "add", ".")
+    git("-C", str(path), "-c", "user.email=test@example.test", "-c", "user.name=Parity",
+        "commit", "-qm", "Fixture")
+
+
+def projection(server, thread):
+    return server.rpc("orchestration.getThreadProjection", {"threadId": thread}).get("value", {})
+
+
+def wait_for(server, thread, done, seconds=60):
+    deadline = time.monotonic() + seconds
+    while True:
+        current = projection(server, thread)
+        if done(current) or time.monotonic() > deadline:
+            return current
+        time.sleep(0.25)
+
+
+def settled(current):
+    runs = current.get("runs", [])
+    return bool(runs) and all(
+        r.get("status") not in ("preparing", "starting", "running", "waiting", "queued") for r in runs)
+
+
+def on_disk(path):
+    """What is at a worktree path: whether it exists, is a Git worktree (a `.git` file) and on
+    which branch, and its top-level entries (a link shown with its target)."""
+    if not path or not Path(path).exists():
+        return {"exists": False}
+    root = Path(path)
+    entries = {}
+    for entry in sorted(root.iterdir()):
+        if entry.name == ".git":
+            continue
+        entries[entry.name] = (f"link -> {os.readlink(entry)}" if entry.is_symlink()
+                               else "dir" if entry.is_dir() else "file")
+    git_entry = root / ".git"
+    branch = None
+    if git_entry.exists():
+        try:
+            branch = git("-C", str(root), "rev-parse", "--abbrev-ref", "HEAD")
+        except subprocess.CalledProcessError:
+            branch = "<unreadable>"
+    return {"exists": True, "git": "file" if git_entry.is_file() else "dir" if git_entry.is_dir() else None,
+            "branch": branch, "entries": entries}
+
+
+def launch_in(server, root, log, folder, strategy):
+    status, _, _ = http(server.url, "POST", "/api/projects/mutate", encode({
+        "type": "project.create", "commandId": "create-project", "projectId": PROJECT,
+        "title": "Launch", "workspaceRoot": str(folder)}),
+        {"Cookie": server.cookie, "Content-Type": "application/json"})
+    record = {"project created": status}
+    launched = server.rpc("orchestration.launchThread", {
+        "commandId": "launch", "threadId": LAUNCHED, "projectId": PROJECT, "title": "Launched",
+        "modelSelection": {"instanceId": "codex", "model": "fixture"}, "runtimeMode": "full-access",
+        "interactionMode": "default", "workspaceStrategy": strategy,
+        "initialMessage": {"text": "Hello from the worktree", "attachments": []}})
+    record["launch"] = {"_tag": launched.get("_tag"), "threadId": launched.get("value", {}).get("threadId"),
+                        "error": launched.get("cause") if launched.get("_tag") != "Success" else None}
+    final = wait_for(server, LAUNCHED, settled, seconds=60 if launched.get("_tag") == "Success" else 1)
+    thread = final.get("thread", {})
+    record["thread"] = {"worktreePath": thread.get("worktreePath"), "branch": thread.get("branch")}
+    record["runs"] = [{"status": r.get("status"), "workspacePreparation": r.get("workspacePreparation")}
+                      for r in final.get("runs", [])]
+    record["worktree on disk"] = on_disk(thread.get("worktreePath"))
+    return record
+
+
+def single_repository(server, root, log, tmp):
+    folder = root / "projects" / "app"
+    repository(folder)
+    return launch_in(server, root, log, folder,
+                  {"type": "worktree", "baseRef": "main", "branch": "feature"})
+
+
+def generated_branch(server, root, log, tmp):
+    folder = root / "projects" / "app"
+    repository(folder)
+    return launch_in(server, root, log, folder, {"type": "worktree", "baseRef": "main"})
+
+
+def missing_base(server, root, log, tmp):
+    folder = root / "projects" / "app"
+    repository(folder)
+    record = launch_in(server, root, log, folder,
+                    {"type": "worktree", "baseRef": "no-such-branch", "branch": "feature"})
+    # Refused before any thread exists.
+    record["thread read"] = server.rpc("orchestration.getThreadProjection",
+                                       {"threadId": LAUNCHED}).get("_tag")
+    return record
+
+
+def existing_branch(server, root, log, tmp):
+    folder = root / "projects" / "app"
+    repository(folder)
+    git("-C", str(folder), "branch", "feature")
+    record = launch_in(server, root, log, folder,
+                    {"type": "worktree", "baseRef": "main", "branch": "feature"})
+    record["thread read"] = server.rpc("orchestration.getThreadProjection",
+                                       {"threadId": LAUNCHED}).get("_tag")
+    return record
+
+
+FLOWS = (("single repository", single_repository),
+         ("existing branch", existing_branch),
+         ("generated branch", generated_branch),
+         ("missing base", missing_base))
+
+
+def mask(value, tmp):
+    text = json.dumps(value, sort_keys=True)
+    for side in ("original", "rust"):
+        text = text.replace(f"{tmp}/{side}", "<home>")
+    # The worktree folder's own name carries a hash of the project and branch; a branch the
+    # launch did not name is a random `t3/<hex>` (its folder `t3-<hex>`).
+    text = re.sub(r"-[0-9a-f]{16}(-\d+)?", "-<hash>", text)
+    text = re.sub(r"t3([/-])[0-9a-f]{8}", r"t3\1<hex>", text)
+    return json.loads(TIME.sub("<time>", UUID.sub("<uuid>", text)))
+
+
+def start(stack, side, flow, command, tmp):
+    fake_bin = tmp / f"{side}-{flow}-bin"
+    write_fake_clis(fake_bin, {"codex"})
+    log = tmp / f"{side}-{flow}-provider.log"
+    env = {**GIT_ISOLATION, "FAKE_PROVIDER_CLI": str(FIXTURES / "fake_cli.py"), "FAKE_PROVIDER_LOG": str(log),
+           "FAKE_PROVIDER_SCENARIO": str(FIXTURES / "codex_turn.json"),
+           "PATH": os.pathsep.join([str(fake_bin), path_without(PROVIDER_CLIS | RELAY_TOOLS, tmp / f"{side}-{flow}-hidden")])}
+    root = tmp / side / flow
+    return Server(stack, command, root, secrets.token_urlsafe(32), secrets.token_bytes(32), env), root, log
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original-command", required=True)
+    parser.add_argument("--rust-command", required=True)
+    parser.add_argument("--dump", type=Path, help="write both servers' answers here as JSON")
+    args = parser.parse_args()
+    results = {}
+    with TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        GIT_ISOLATION.update(isolated_git_env(tmp / "git"))
+        for side, command in (("original", args.original_command), ("rust", args.rust_command)):
+            record = {}
+            for flow, run in FLOWS:
+                with ExitStack() as stack:
+                    server, root, log = start(stack, side, flow.replace(" ", "-"), command, tmp)
+                    record.update({f"{flow}: {name}": value for name, value in run(server, root, log, tmp).items()})
+            results[side] = mask(record, tmp)
+    if args.dump:
+        args.dump.write_text(json.dumps(results, indent=1, sort_keys=True))
+    failures = 0
+    original, rust = results["original"], results["rust"]
+    for name in original:
+        same = original[name] == rust.get(name)
+        failures += not same
+        print(f"{'PASS' if same else 'FAIL'} {name}")
+        if not same:
+            print(f"  original {json.dumps(original[name])[:2500]}\n  rust     {json.dumps(rust.get(name))[:2500]}")
+    print(f"{len(original) - failures}/{len(original)} worktree launch checks matched across the reference and the Rust server")
+    return int(failures != 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
