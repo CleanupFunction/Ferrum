@@ -805,14 +805,36 @@ fn snapshot_read_with(projection: &Value, user_turn_limit: Option<usize>) -> Val
         })
         .cloned()
         .collect();
-    let mut read = projection.clone();
-    read["runs"] = json!(kept_runs);
-    read["attempts"] = json!(attempts);
-    read["nodes"] = json!(nodes);
-    read["subagents"] = json!(subagents);
-    read["turnItems"] = json!(turn_items);
-    read["visibleTurnItems"] = json!(visible);
-    read
+    // The projection with these collections replaced, in its own field order. Only the other
+    // fields are copied: a long thread's turn items and nodes are most of it.
+    let mut replaced: HashMap<&str, Value> = HashMap::from([
+        ("runs", json!(kept_runs)),
+        ("attempts", json!(attempts)),
+        ("nodes", json!(nodes)),
+        ("subagents", json!(subagents)),
+        ("turnItems", json!(turn_items)),
+        ("visibleTurnItems", json!(visible)),
+    ]);
+    let mut read = Map::new();
+    for (key, value) in projection.as_object().into_iter().flatten() {
+        let value = replaced
+            .remove(key.as_str())
+            .unwrap_or_else(|| value.clone());
+        read.insert(key.clone(), value);
+    }
+    for key in [
+        "runs",
+        "attempts",
+        "nodes",
+        "subagents",
+        "turnItems",
+        "visibleTurnItems",
+    ] {
+        if let Some(value) = replaced.remove(key) {
+            read.insert(key.to_owned(), value);
+        }
+    }
+    Value::Object(read)
 }
 
 /// The window a read of a thread answers from: a bounded snapshot's ([`bounded_snapshot`]) or
