@@ -53,6 +53,9 @@ pub(crate) trait CommandHost:
     /// Run a `thread-title.generate` effect in the background. Hosts that
     /// run no provider CLIs ignore it.
     fn generate_title(self: Arc<Self>, _effect: crate::title_generation::TitleEffect) {}
+    /// A rollback's file restore, after its dispatch (the reference's
+    /// `provider-thread.rollback` effect). A host that cannot restore files leaves them.
+    fn restore_checkpoint_files(self: Arc<Self>, _effect: CheckpointRestore) {}
     /// Refresh a newly linked pull request after its link command commits.
     /// Hosts without a provider service leave the link unsynchronized.
     fn sync_pull_request_link(self: Arc<Self>, _thread_id: String, _target: Value) {}
@@ -80,6 +83,19 @@ pub(crate) async fn dispatch_orchestration_command<H: CommandHost>(
 ) -> Result<u64, Value> {
     dispatch_command(state, command, None).await
 }
+
+/// A rollback's file restore: `thread_id`'s folder `cwd` back to the checkpoint `tree`, for
+/// the rollback `request_id`.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckpointRestore {
+    pub(crate) thread_id: String,
+    pub(crate) request_id: String,
+    pub(crate) cwd: String,
+    pub(crate) tree: String,
+}
+
+/// `SHARED_WORKSPACE_RESTORE_MESSAGE`.
+pub(crate) const SHARED_WORKSPACE_RESTORE_MESSAGE: &str = "File restore requires an isolated worktree. This workspace may contain changes from another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you no longer need.";
 
 /// The reason a stop without one records: a person stopped the run
 /// (`RunExecutionService.USER_STOP_REASON`).
@@ -3255,15 +3271,61 @@ async fn apply_command<H: CommandHost>(
                     command["scopeId"].as_str().unwrap_or_default()
                 )));
             }
+            let restore_files = command.get("restoreFiles").and_then(Value::as_bool) != Some(false);
+            // A thread in its project folder shares it with everyone else's changes: its files
+            // are never restored (`isCheckpointRestoreIsolated`).
+            let folder = {
+                let store = state.store.read().await;
+                store.threads.get(thread_id).map(|thread| {
+                    let root = store
+                        .project_rows
+                        .get(&thread.project_id)
+                        .and_then(|row| row["workspaceRoot"].as_str())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            store
+                                .projects
+                                .get(&thread.project_id)
+                                .map(|p| p.path.clone())
+                        })
+                        .unwrap_or_default();
+                    thread.row["worktreePath"]
+                        .as_str()
+                        .filter(|path| !path.is_empty())
+                        .filter(|path| {
+                            std::path::Path::new(path.trim_end_matches('/'))
+                                != std::path::Path::new(root.trim_end_matches('/'))
+                        })
+                        .map(str::to_owned)
+                })
+            };
+            let worktree = folder.flatten();
+            if restore_files && worktree.is_none() {
+                return Err(anyhow::anyhow!(SHARED_WORKSPACE_RESTORE_MESSAGE));
+            }
             let second = state
                 .commit_receipted(
                     Event::ThreadPatched {
                         thread_id: thread_id.to_owned(),
-                        patch: json!({"row":{"rollbackRequestId":receipt.command_id,"rollbackFailure":Value::Null}}),
+                        patch: json!({"row":{
+                            "rollbackRequestId":receipt.command_id,
+                            "rollbackFailure":Value::Null,
+                            "rollbackUnrestored":Value::Null,
+                        }}),
                     },
                     Some(receipt.clone()),
                 )
                 .await?;
+            if restore_files {
+                if let Some(cwd) = worktree {
+                    state.clone().restore_checkpoint_files(CheckpointRestore {
+                        thread_id: thread_id.to_owned(),
+                        request_id: receipt.command_id.clone(),
+                        cwd,
+                        tree: target.tree.clone(),
+                    });
+                }
+            }
             return Ok(second.id);
         }
         "thread.created.record" => {
