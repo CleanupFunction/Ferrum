@@ -42,6 +42,6 @@ These are the live acceptance checks that need no real provider: listing and sea
 | --- | --- |
 | `--database PATH` | The `statev2.sqlite` to copy (required). |
 | `--rust-command CMD` | The Ferrum server to start (required). |
-| `--work-dir DIR` | Where the copy goes (default `$TMPDIR` or `/tmp`). |
+| `--work-dir DIR` | Where the copy goes (default `$TMPDIR` or `/tmp`). The fake Claude Code, its fixture and its log always go in the system temporary directory: the harness keeps a provider program on the server's PATH only when its real file is there, and hides any other as a real CLI. |
 | `--keep` | Keep the copied home, to inspect it. |
 | `--timeout SECONDS` | How long the agent-tool checks may take (default 120). |
