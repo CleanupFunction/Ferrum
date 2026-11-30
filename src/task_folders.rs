@@ -10,10 +10,10 @@
 //! at the same place, on the launch's branch, started at that repository's own branch.
 //! The folder is recorded, so `workspace.taskFolder` names it.
 //!
-//! This covers a project folder that is not itself a repository. A repository project folder
-//! holding repositories, `.code-workspace` folders, tracked folders added by hand and
-//! `t3.json` `worktreeLayout` commands are not covered yet; such a launch keeps the plain
-//! single worktree.
+//! A project folder that is itself a repository gets its own worktree as the folder, with its
+//! repositories' worktrees inside it (`projectIsWorktree`); one that is not gets links.
+//! `.code-workspace` folders, tracked folders added by hand and `t3.json` `worktreeLayout`
+//! commands are not covered yet.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -50,6 +50,8 @@ pub(crate) struct TaskFolder {
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     project_root: PathBuf,
+    /// The project folder is a repository: its own worktree is the folder.
+    project_is_repository: bool,
     /// Every repository found, selected or not: none of them is linked into the folder.
     tracked: Vec<PathBuf>,
     selected: Vec<PathBuf>,
@@ -194,13 +196,11 @@ async fn has_commit(repository: &Path, revision: &str) -> bool {
     .is_some()
 }
 
-/// `plan`: the task folder a worktree launch of `root` makes, or `None` for a plain worktree.
-/// Only a project folder that is not itself a repository is planned here (see the module doc).
+/// `plan`: the task folder a worktree launch of `root` makes, or `None` for a plain worktree
+/// (a project folder holding no repositories, with none named).
 pub(crate) async fn plan(root: &str, strategy: &Value) -> Result<Option<Plan>, String> {
     let project_root = PathBuf::from(root);
-    if project_root.join(".git").exists() {
-        return Ok(None);
-    }
+    let project_is_repository = project_root.join(".git").exists();
     let tracked = discover(&project_root).await;
     let requested = strategy.get("repositories").and_then(Value::as_array);
     if tracked.is_empty() && requested.is_none_or(|r| r.is_empty()) {
@@ -243,6 +243,7 @@ pub(crate) async fn plan(root: &str, strategy: &Value) -> Result<Option<Plan>, S
     }
     Ok(Some(Plan {
         project_root,
+        project_is_repository,
         tracked,
         selected: with_commits,
     }))
@@ -439,20 +440,31 @@ pub(crate) async fn create(
     temporary: bool,
     base_ref: &str,
     from_origin: bool,
+    project_start: (&str, &str),
     parent: &Path,
     submodules: Option<&str>,
 ) -> Result<(TaskFolder, String), String> {
     let mut branch = branch.to_owned();
     if temporary && branch.contains('/') {
         let first = branch.split('/').next().unwrap_or_default().to_owned();
-        for repository in &plan.selected {
+        let project = plan.project_is_repository.then_some(&plan.project_root);
+        for repository in plan.selected.iter().chain(project) {
             if has_commit(repository, &format!("refs/heads/{first}")).await {
                 branch = branch.replace('/', "-");
                 break;
             }
         }
     }
-    let branch = free_branch_name(&plan.selected, &branch).await;
+    // A name the project folder already has is Git's to refuse, as for a single worktree.
+    let branch = if plan.project_is_repository && collides(&plan.project_root, &branch).await {
+        branch
+    } else {
+        let mut checked = plan.selected.clone();
+        if plan.project_is_repository {
+            checked.push(plan.project_root.clone());
+        }
+        free_branch_name(&checked, &branch).await
+    };
     let anchor = plan.project_root.clone();
     let root = allocate_root(parent, project_id, &anchor, &branch)
         .map_err(|e| format!("Could not create the task folder: {e}"))?;
@@ -462,15 +474,42 @@ pub(crate) async fn create(
         project_root: plan.project_root.display().to_string(),
         anchor: anchor.display().to_string(),
         project_path: root.display().to_string(),
-        project_is_worktree: false,
+        project_is_worktree: plan.project_is_repository,
         repositories: Vec::new(),
     };
     let made = async {
-        link_folder(&plan.project_root, &root, &plan.tracked)
-            .map_err(|e| format!("Could not link the project folder: {e}"))?;
+        if plan.project_is_repository {
+            // The project's own worktree is the folder, from the launch's base.
+            let (start, base) = project_start;
+            crate::local_services::vcs::create_worktree_at(
+                &plan.project_root.display().to_string(),
+                start,
+                &branch,
+                base,
+                &root.display().to_string(),
+                submodules,
+            )
+            .await
+            .map_err(|error| {
+                let detail = error["detail"]
+                    .as_str()
+                    .or(error["message"].as_str())
+                    .unwrap_or("git worktree add failed");
+                format!("Could not create the project worktree: {detail}")
+            })?;
+        } else {
+            link_folder(&plan.project_root, &root, &plan.tracked)
+                .map_err(|e| format!("Could not link the project folder: {e}"))?;
+        }
         for repository in &plan.selected {
             let relative = repository.strip_prefix(&anchor).unwrap_or(repository);
             let worktree = root.join(relative);
+            // The project's checkout already holds something there (it tracks that path).
+            if worktree.is_symlink()
+                || std::fs::read_dir(&worktree).is_ok_and(|mut entries| entries.next().is_some())
+            {
+                continue;
+            }
             if let Some(dir) = worktree.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
@@ -536,6 +575,23 @@ pub(crate) async fn remove(folder: &TaskFolder, force: bool, branch: Option<&str
                 }
             }
             Err(_) => kept.push(repository.worktree_path.clone()),
+        }
+    }
+    if kept.is_empty() && folder.project_is_worktree {
+        let removed = crate::local_services::vcs::remove_worktree(
+            &folder.project_root,
+            &folder.project_path,
+            force,
+        )
+        .await;
+        match removed {
+            Ok(_) => {
+                if let Some(branch) = branch {
+                    let _ =
+                        git_ok(Path::new(&folder.project_root), &["branch", "-D", branch]).await;
+                }
+            }
+            Err(_) => kept.push(folder.project_path.clone()),
         }
     }
     if kept.is_empty() {
