@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Nested repository checkpoint scopes, on the reference and on the Rust server.
+
+A thread working in a project folder that holds other repositories records a checkpoint scope
+for each repository its turn changed (`kind: "manual"`, with `repositoryPath` and `label`). Each
+such scope keeps its own checkpoints: the baseline the run started from, and what the run left.
+The root's capture leaves the nested repositories out, so it does not record a clone as an
+embedded repository.
+
+Flows:
+- clone in the project: the project folder is a repository holding an independent clone at
+  `vendor/lib`. A fake Codex turn edits `README.md` in both.
+- untouched clone: the same, but the turn edits only the project's `README.md`: the clone gets
+  no scope.
+
+Compared after the run settles (from the thread's projection):
+- `checkpointScopes`: every field. Times and ids are masked; the id keeps its form.
+- `checkpoints`, in order, by scope, ordinal, run, node, parent, `appRunOrdinal` and status.
+  A repository checkpoint's `files` are compared too. The root's `files` and every `ref` and
+  `capturedAt` are not compared: the root's file summary is a separate gap.
+- The checkpoint turn items: still one, on the root scope.
+- Whether the root's turn diff (`getTurnDiff` 0 to 1) names `vendor/lib`.
+
+All data is fake: temporary homes, local repositories and a fake CLI.
+"""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+from urllib.parse import quote
+
+from client_thread_parity import FIXTURES, GIT_ISOLATION, write_fake_clis
+from link_request_parity import TIME, UUID, Server
+from parity_harness import PROVIDER_CLIS, RELAY_TOOLS, encode, http, isolated_git_env, path_without
+
+PROJECT = "project:scopes"
+THREAD = "thread:scopes"
+
+
+def git(*args):
+    return subprocess.run(["git", *args], env={**os.environ, **GIT_ISOLATION},  # parity-env: git, not a T3 server
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def repository(path):
+    path.mkdir(parents=True, exist_ok=True)
+    git("init", "-qb", "main", str(path))
+    (path / "README.md").write_text(f"{path.name}\n")
+    git("-C", str(path), "add", "README.md")
+    git("-C", str(path), "-c", "user.email=test@example.test", "-c", "user.name=Parity", "commit", "-qm", "Fixture")
+
+
+def projection(server):
+    return server.rpc("orchestration.getThreadProjection", {"threadId": THREAD}).get("value", {})
+
+
+def settled(current):
+    runs = current.get("runs", [])
+    return bool(runs) and all(
+        r.get("status") not in ("preparing", "starting", "running", "waiting", "queued") for r in runs)
+
+
+def wait_settled(server, seconds=60):
+    deadline = time.monotonic() + seconds
+    while True:
+        current = projection(server)
+        # The checkpoint lands after the run ends.
+        if (settled(current) and current.get("checkpoints")) or time.monotonic() > deadline:
+            return current
+        time.sleep(0.25)
+
+
+def scenario(tmp, name, files):
+    steps = json.loads((FIXTURES / "codex_turn.json").read_text())
+    at = next(i for i, step in enumerate(steps["steps"]) if step.get("expect") == "turn/start")
+    steps["steps"].insert(at + 1, {"writeFiles": files})
+    path = tmp / f"{name}.json"
+    path.write_text(json.dumps(steps))
+    return path
+
+
+def observe(server, root, folder):
+    status, _, _ = http(server.url, "POST", "/api/projects/mutate", encode({
+        "type": "project.create", "commandId": "create-project", "projectId": PROJECT,
+        "title": "Scopes", "workspaceRoot": str(folder)}),
+        {"Cookie": server.cookie, "Content-Type": "application/json"})
+    launched = server.rpc("orchestration.launchThread", {
+        "commandId": "launch", "threadId": THREAD, "projectId": PROJECT, "title": "Scopes",
+        "modelSelection": {"instanceId": "codex", "model": "fixture"}, "runtimeMode": "full-access",
+        "interactionMode": "default", "workspaceStrategy": {"type": "root"},
+        "initialMessage": {"text": "Edit both", "attachments": []}})
+    final = wait_settled(server)
+    record = {"project created": status, "launch": launched.get("_tag"),
+              "runs": [r.get("status") for r in final.get("runs", [])]}
+    record["checkpointScopes"] = final.get("checkpointScopes")
+    record["checkpoints"] = [
+        {key: value for key, value in checkpoint.items()
+         if key not in ("ref", "capturedAt") and not (key == "files" and checkpoint.get("scopeId", "").endswith(":name:root"))}
+        for checkpoint in final.get("checkpoints", [])]
+    record["checkpoint items"] = [
+        {"scopeId": item.get("scopeId"), "checkpointId": item.get("checkpointId")}
+        for item in final.get("turnItems", []) if item.get("type") == "checkpoint"]
+    diff = server.rpc("orchestration.getTurnDiff", {"threadId": THREAD, "fromTurnCount": 0, "toTurnCount": 1})
+    record["root diff names vendor/lib"] = "vendor/lib" in str(diff.get("value", {}).get("diff"))
+    return record
+
+
+def project_with_clone(root):
+    folder = root / "projects" / "app"
+    repository(folder)
+    repository(folder / "vendor" / "lib")
+    return folder
+
+
+def clone_in_project(server, root, tmp):
+    return observe(server, root, project_with_clone(root))
+
+
+def untouched_clone(server, root, tmp):
+    return observe(server, root, project_with_clone(root))
+
+
+FLOWS = (("clone in the project", clone_in_project, {"README.md": "# project\n", "vendor/lib/README.md": "# clone\n"}),
+         ("untouched clone", untouched_clone, {"README.md": "# project\n"}))
+
+
+def mask(value, tmp):
+    text = json.dumps(value, sort_keys=True)
+    for side in ("original", "rust"):
+        home = f"{tmp}/{side}"
+        once = quote(home, safe="-_.!~*'()")
+        text = text.replace(quote(once, safe="-_.!~*'()"), "<home>").replace(once, "<home>").replace(home, "<home>")
+    text = re.sub(r"<home>(%2F|%252F)[a-z0-9-]+", r"<home>\1<flow>", text)
+    text = re.sub(r"<home>/[a-z0-9-]+/", "<home>/<flow>/", text)
+    return json.loads(TIME.sub("<time>", UUID.sub("<uuid>", text)))
+
+
+def start(stack, side, flow, command, tmp, files):
+    fake_bin = tmp / f"{side}-{flow}-bin"
+    write_fake_clis(fake_bin, {"codex"})
+    log = tmp / f"{side}-{flow}-provider.log"
+    env = {**GIT_ISOLATION, "FAKE_PROVIDER_CLI": str(FIXTURES / "fake_cli.py"), "FAKE_PROVIDER_LOG": str(log),
+           "FAKE_PROVIDER_SCENARIO": str(scenario(tmp, f"{side}-{flow}", {
+               str(tmp / side / flow / "projects" / "app" / name): text for name, text in files.items()})),
+           "PATH": os.pathsep.join([str(fake_bin), path_without(PROVIDER_CLIS | RELAY_TOOLS, tmp / f"{side}-{flow}-hidden")])}
+    root = tmp / side / flow
+    return Server(stack, command, root, secrets.token_urlsafe(32), secrets.token_bytes(32), env), root
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original-command", required=True)
+    parser.add_argument("--rust-command", required=True)
+    parser.add_argument("--dump", type=Path, help="write both servers' answers here as JSON")
+    args = parser.parse_args()
+    results = {}
+    with TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        GIT_ISOLATION.update(isolated_git_env(tmp / "git"))
+        for side, command in (("original", args.original_command), ("rust", args.rust_command)):
+            record = {}
+            for flow, run, files in FLOWS:
+                with ExitStack() as stack:
+                    server, root = start(stack, side, flow.replace(" ", "-"), command, tmp, files)
+                    record.update({f"{flow}: {name}": value for name, value in run(server, root, tmp).items()})
+            results[side] = mask(record, tmp)
+    if args.dump:
+        args.dump.write_text(json.dumps(results, indent=1, sort_keys=True))
+    failures = 0
+    original, rust = results["original"], results["rust"]
+    for name in original:
+        same = original[name] == rust.get(name)
+        failures += not same
+        print(f"{'PASS' if same else 'FAIL'} {name}")
+        if not same:
+            print(f"  original {json.dumps(original[name])[:3000]}\n  rust     {json.dumps(rust.get(name))[:3000]}")
+    print(f"{len(original) - failures}/{len(original)} checkpoint scope checks matched across the reference and the Rust server")
+    return int(failures != 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

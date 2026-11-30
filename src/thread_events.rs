@@ -372,7 +372,8 @@ impl Order {
                 ..
             }
             | crate::Event::RunFinished { .. } => Order::End,
-            crate::Event::CheckpointCaptured { .. } => Order::Checkpoint,
+            crate::Event::CheckpointCaptured { .. }
+            | crate::Event::RepositoryCheckpointCaptured { .. } => Order::Checkpoint,
             crate::Event::RunStarted(_) | crate::Event::RunQueued { .. } => Order::Dispatch,
             crate::Event::RunRestarted { .. } => Order::Restart,
             crate::Event::ThreadPatched { patch, .. } if patch["cohortStopped"] == true => {

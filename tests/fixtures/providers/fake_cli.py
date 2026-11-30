@@ -629,6 +629,13 @@ while index < len(steps) or resumes:
         os.makedirs(folder, exist_ok=True)
         with open(os.path.join(folder, f"agent-{spec['agent']}.jsonl"), "a") as handle:
             handle.write("".join(json.dumps(fill(line)) + "\n" for line in spec["lines"]))
+    elif "writeFiles" in step:
+        # Files the turn changes: absolute, or relative to the folder it runs in.
+        for relative, content in step["writeFiles"].items():
+            target = os.path.join(os.getcwd(), relative)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w") as handle:
+                handle.write(content)
     elif "stderr" in step:
         sys.stderr.write(step["stderr"] + "\n")
         sys.stderr.flush()

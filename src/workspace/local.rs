@@ -177,6 +177,39 @@ impl Workspace for LocalWorkspace {
     fn capture_git_tree<'a>(&'a self, cwd: &'a str) -> WorkspaceFuture<'a, Option<String>> {
         capture_git_tree(cwd).boxed()
     }
+    fn capture_git_tree_excluding<'a>(
+        &'a self,
+        cwd: &'a str,
+        nested: &'a [String],
+    ) -> WorkspaceFuture<'a, Option<String>> {
+        async move {
+            let excluded = nested_exclusions(cwd, nested).await;
+            capture_git_tree_without(cwd, &excluded).await
+        }
+        .boxed()
+    }
+    fn checkpoint_repositories<'a>(
+        &'a self,
+        project_root: &'a str,
+        tracked: &'a [Value],
+        worktree_path: Option<&'a str>,
+    ) -> WorkspaceFuture<'a, Vec<crate::workspace::CheckpointRepository>> {
+        crate::task_folders::thread_repositories(
+            &self.data_dir,
+            project_root,
+            tracked,
+            worktree_path,
+        )
+        .boxed()
+    }
+    fn tree_changes<'a>(
+        &'a self,
+        cwd: &'a str,
+        from: &'a str,
+        to: &'a str,
+    ) -> WorkspaceFuture<'a, Vec<Value>> {
+        tree_changes(cwd, from, to).boxed()
+    }
     fn pull_request<'a>(
         &'a self,
         method: &'a str,
@@ -522,8 +555,105 @@ mod tests {
     }
 }
 
+/// The relative paths (`/`-joined) of the `nested` repositories strictly inside `cwd`, less
+/// those its `.gitmodules` lists (a submodule's commit is the outer repository's change) and
+/// those Git ignores there (`git add` refuses a pathspec naming an ignored folder)
+/// (`nestedScopePaths`, `filterIgnoredPaths`).
+async fn nested_exclusions(cwd: &str, nested: &[String]) -> Vec<String> {
+    let root = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
+    let submodules = crate::task_folders::submodule_relative_paths(&root).await;
+    let mut relative = Vec::new();
+    for path in nested {
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        let Ok(inside) = real.strip_prefix(&root) else {
+            continue;
+        };
+        let text = inside
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if !text.is_empty() && !submodules.contains(&text) && !relative.contains(&text) {
+            relative.push(text);
+        }
+    }
+    if relative.is_empty() {
+        return relative;
+    }
+    let mut check = crate::login_shell::tokio_command("git");
+    check
+        .args(["-C", cwd, "check-ignore", "--no-index", "-z", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let ignored: Vec<String> = match check.spawn() {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let input: String = relative.iter().map(|path| format!("./{path}\0")).collect();
+                let _ = stdin.write_all(input.as_bytes()).await;
+            }
+            match child.wait_with_output().await {
+                Ok(output) => String::from_utf8_lossy(&output.stdout)
+                    .split('\0')
+                    .filter(|path| !path.is_empty())
+                    .map(|path| path.trim_start_matches("./").to_owned())
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+    relative.retain(|path| !ignored.contains(path));
+    relative
+}
+
+/// `git diff --numstat` between two trees, as checkpoint file summaries.
+async fn tree_changes(cwd: &str, from: &str, to: &str) -> Vec<Value> {
+    let output = crate::login_shell::tokio_command("git")
+        .args([
+            "-C",
+            cwd,
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            from,
+            to,
+        ])
+        .output()
+        .await;
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| {
+            let mut parts = entry.splitn(3, '\t');
+            let additions = parts.next()?;
+            let deletions = parts.next()?;
+            let path = parts.next()?;
+            Some(serde_json::json!({
+                "path": path,
+                "kind": "modified",
+                "additions": additions.parse::<u64>().unwrap_or(0),
+                "deletions": deletions.parse::<u64>().unwrap_or(0),
+            }))
+        })
+        .collect()
+}
+
 /// Write the working copy into a scratch index and return its tree id.
 pub(crate) async fn capture_git_tree(cwd: &str) -> Option<String> {
+    capture_git_tree_without(cwd, &[]).await
+}
+
+/// [`capture_git_tree`] leaving out `excluded` (relative paths).
+async fn capture_git_tree_without(cwd: &str, excluded: &[String]) -> Option<String> {
     let cwd = std::path::Path::new(cwd);
     if !cwd.is_dir() {
         return None;
@@ -552,6 +682,11 @@ pub(crate) async fn capture_git_tree(cwd: &str) -> Option<String> {
     let mut add = crate::login_shell::tokio_command("git");
     add.args(["-C", cwd.to_str()?, "add", "-A", "--"])
         .arg(".")
+        .args(
+            excluded
+                .iter()
+                .map(|path| format!(":(exclude,literal){path}")),
+        )
         .env("GIT_INDEX_FILE", &index_text);
     if !add.status().await.ok()?.success() {
         let _ = tokio::fs::remove_file(&index_path).await;
@@ -568,4 +703,59 @@ pub(crate) async fn capture_git_tree(cwd: &str) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(test)]
+mod nested_repository_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=t@example.test", "-c", "user.name=T"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    async fn entries(cwd: &str, tree: &str) -> String {
+        let output = crate::login_shell::tokio_command("git")
+            .args(["-C", cwd, "ls-tree", "-r", "--name-only", tree])
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_nested_clone_stays_out_of_the_outer_capture_but_a_submodule_path_does_not() {
+        let root = std::env::temp_dir().join(format!("t3-nested-{}", crate::platform::uuid_v4()));
+        let lib = root.join("vendor/lib");
+        let sub = root.join("modules/sub");
+        for repo in [&root, &lib, &sub] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q"]);
+            std::fs::write(repo.join("README.md"), "x\n").unwrap();
+            git(repo, &["add", "README.md"]);
+            git(repo, &["commit", "-qm", "init"]);
+        }
+        std::fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = modules/sub\n\turl = ./modules/sub\n",
+        )
+        .unwrap();
+        let cwd = root.display().to_string();
+        let whole = capture_git_tree(&cwd).await.unwrap();
+        assert!(entries(&cwd, &whole).await.contains("vendor/lib"));
+        let nested = [lib.display().to_string(), sub.display().to_string()];
+        let excluded = nested_exclusions(&cwd, &nested).await;
+        assert_eq!(excluded, vec!["vendor/lib".to_owned()]);
+        let tree = capture_git_tree_without(&cwd, &excluded).await.unwrap();
+        let listed = entries(&cwd, &tree).await;
+        assert!(!listed.contains("vendor/lib"), "{listed}");
+        assert!(listed.contains("modules/sub"), "{listed}");
+        std::fs::remove_dir_all(&root).ok();
+    }
 }
