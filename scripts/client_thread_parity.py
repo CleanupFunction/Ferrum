@@ -792,7 +792,7 @@ PROVIDER_SCENARIOS = [
     # A message steers the running turn (Codex `turn/steer`), which then answers it, and Stop
     # interrupts it.
     # A message steers the running Claude turn: it goes to the CLI the turn runs (priority
-    # "now"), pending until Claude echoes its uuid, and the turn goes on to complete.
+    # "next"), pending until Claude echoes its uuid, and the turn goes on to complete.
     {"name": "claude steer", "instance": "claudeAgent", "model": "claude-opus-5-5", "scenario": "claude_steer.json",
      "steer": {"text": "Also print the date", "ack": "Steered: printing the date too"}},
     # A steer Claude has not taken when the user stops the turn: it ends cancelled.
@@ -1500,9 +1500,10 @@ def without_home(value, extra, paths):
             without_home(item, extra, paths)
 
 
-def turn_inputs(log, root):
+def turn_inputs(log, root, steers=False):
     """What the provider CLI was asked: each Codex turn/start input and each Claude user message,
-    with homes and ids masked and image data by its hash."""
+    with homes and ids masked and image data by its hash. With `steers`, only the Claude user
+    messages sent with a priority (steers), with that priority."""
     def mask(value):
         if isinstance(value, str):
             value = re.sub(r"data:([^;]+);base64,([A-Za-z0-9+/=]+)",
@@ -1522,7 +1523,11 @@ def turn_inputs(log, root):
     for line in (messages.read_text().splitlines() if messages.exists() else []):
         with contextlib.suppress(ValueError):
             message = json.loads(json.loads(line)["line"])
-            if message.get("method") == "turn/start":
+            if steers:
+                if message.get("type") == "user" and "priority" in message:
+                    out.append(f"claude steer priority={message['priority']} "
+                               f"{json.dumps(mask(message.get('message')), sort_keys=True)}")
+            elif message.get("method") == "turn/start":
                 out.append(f"turn/start input {json.dumps(mask(message['params'].get('input')), sort_keys=True)}")
             # A steer goes with a priority; the turn's own message without one.
             elif message.get("type") == "user" and "priority" not in message:
@@ -2531,6 +2536,11 @@ def compare_turn(original, rust):
     launch = [original.get("launch", []), rust.get("launch", [])]
     if launch[0] != launch[1]:
         problems["cli launch"] = [f"original {line}" for line in launch[0]] + [f"rust     {line}" for line in launch[1]]
+    # What a steer asks of the CLI: Claude Code cancels the tool calls in flight for a "now"
+    # steer, and answers a "next" one once they end.
+    steers = [original.get("steers", []), rust.get("steers", [])]
+    if steers[0] != steers[1]:
+        problems["cli steers"] = [f"original {line}" for line in steers[0]] + [f"rust     {line}" for line in steers[1]]
     inputs = [original.get("inputs", []), rust.get("inputs", [])]
     if inputs[0] != inputs[1]:
         problems["turn input"] = [f"original {line}" for line in inputs[0]] + [f"rust     {line}" for line in inputs[1]]
@@ -2903,6 +2913,7 @@ def provider_turns(args, credentials):
                 outcomes[name]["launch"] = cli_launch(log, temporary)
                 if scenario.get("uploads"):
                     outcomes[name]["inputs"] = turn_inputs(log, temporary)
+                outcomes[name]["steers"] = turn_inputs(log, temporary, steers=True)
                 outcomes[name]["mcp"] = agent_mcp(log, temporary)
         if args.dump:
             for name, outcome in outcomes.items():

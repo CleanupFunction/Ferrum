@@ -148,7 +148,7 @@ pub(crate) async fn plan<H: CommandHost>(
 }
 
 /// Record the steer message on its run and hand it to the run's provider
-/// turn (Codex `turn/steer`; for Claude, a priority `now` user message).
+/// turn (Codex `turn/steer`; for Claude, a priority `next` user message).
 pub(super) async fn steer<H: CommandHost>(
     state: Arc<H>,
     receipt: &CommandReceipt,
