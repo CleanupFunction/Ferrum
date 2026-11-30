@@ -141,7 +141,36 @@ The same load the trials can now run (`load.py`, 35 minutes) drove each server o
 
 Neither server grew in memory over the window. Ferrum completed both fake turns (2.0 s each); the reference completed its first and failed its second, a mismatch between the fixture and its second turn, not a load result.
 
-The gap is in reading long threads. For `getThreadProjection` the reference reads only a bounded window of the thread's rows (`getThreadSnapshotWindow`). For a thread no client holds open, Ferrum reads the whole thread from the database and builds the whole projection before cutting it to the same window. On the largest threads that's about a second a read, and it accounts for most of the extra CPU in this mix. Clients call it once per action (starting a turn, interrupting, reverting, stopping), and a thread the desktop has open is already in memory. So the slow case is mostly agents, and threads no window holds. Reading only the window from the database, as the reference does, is the fix; it's tracked as follow-up work.
+The gap was in reading long threads. For `getThreadProjection` the reference reads only a bounded window of the thread's rows (`getThreadSnapshotWindow`). For a thread no client held open, Ferrum read the whole thread from the database and built the whole projection before cutting it to the same window. On the largest threads that was about a second a read, and it accounted for most of the extra CPU in this mix. Clients call it once per action (starting a turn, interrupting, reverting, stopping), and a thread the desktop has open is already in memory. So the slow case was mostly agents, and threads no window holds.
+
+#### Reading only the window
+
+Two changes followed:
+
+- **#451:** `getThreadProjection` answers with the newest window, as the reference does, not the whole thread.
+- **#455:** for a thread no client holds open, both `getThreadProjection` and a bounded `subscribeThread` snapshot read only the window from the database. Each turn item and node is read as an outline (the columns, and the few record fields that choose a window), the window is chosen from that, and only the records it keeps are read whole. It also stopped copying the whole projection each time a window is chosen.
+
+The same 35-minute load then ran again, each build on its own fresh copy of the database:
+
+| Same load, 35 minutes | `main` before | with #451 | with #451 and #455 | Reference |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, % of a core, mean / p95 | 15.4% / 39.5% | 14.9% / 34.5% | 10.7% / 22.5% | 10.8% / 22.5% |
+| RSS, first-minute mean → last-minute mean | 804 → 811 MiB | 769 → 641 MiB | 602 → 548 MiB | 685 → 690 MiB |
+| `getThreadProjection`, p50 / p99 / max | 32 ms / 1.16 s / 1.39 s | 34 ms / 548 ms / 645 ms | 23 ms / 286 ms / 337 ms | 29 ms / 74 ms / 252 ms |
+| `subscribeThread` (first snapshot), p50 / max | 1.16 s / 1.40 s | 1.02 s / 1.80 s | 509 ms / 640 ms | 79 ms / 174 ms |
+| `searchThreads`, p50 / p99 | 96 / 166 ms | 100 / 168 ms | 94 / 147 ms | 67 / 119 ms |
+| failed requests | 0 of 4,028 | 0 of 4,209 | 0 of 4,213 | 0 of 4,330 |
+
+CPU now matches the reference, and memory stays below it. Long threads are still slower to read:
+
+- **`getThreadProjection`:** p99 is 286 ms against 74 ms. The p99 comes from the five largest threads (5,000–12,000 turn items). On the largest, a read takes about 150 ms on an idle machine:
+  - about 60 ms in the database;
+  - about 45 ms choosing the window from about 12,000 outlines;
+  - about 25 ms building the wire projection;
+  - about 20 ms for the bounded answer.
+
+  The reference chooses its window in SQL and never builds the other rows.
+- **`subscribeThread`:** only 3 first snapshots are in each run (one per watched thread), so its figures are rough. Its remaining time is not yet broken down.
 
 ### Side by side on a copy of a real database
 
