@@ -2812,6 +2812,10 @@ def scenario_drivers(scenario):
     return {TURN_CLIS[instance] for instance in {scenario["instance"], *switched} if instance}
 
 
+# Every unexpected result's label, so a run that fails says why at its end.
+UNEXPECTED = []
+
+
 def provider_turns(args, credentials):
     """Run each provider scenario on both servers; the number of unexpected results."""
     xfail = json.loads((ROOT / "scripts/client_thread_parity_xfail.json").read_text())
@@ -2914,6 +2918,7 @@ def provider_turns(args, credentials):
                 print(f"XFAIL {label}: {xfail[scenario['name']][check]}")
             elif check in problems:
                 failures += 1
+                UNEXPECTED.append(f"FAIL {label}")
                 print(f"FAIL {label}")
                 for problem in problems[check][:40]:
                     print(f"  {problem}")
@@ -2922,6 +2927,7 @@ def provider_turns(args, credentials):
                 print(f"RACY {label}: matched this time")
             else:
                 failures += 1
+                UNEXPECTED.append(f"XPASS {label}")
                 print(f"XPASS {label}: remove it from client_thread_parity_xfail.json")
         if not problems:
             print(f"PASS {scenario['name']}")
@@ -2979,6 +2985,7 @@ def thread_checks(args, credentials, temporary):
                                     + "\n    rust     " + json.dumps(comparable[1], sort_keys=True)[:3000])
         if problems:
             failures += 1
+            UNEXPECTED.append(f"FAIL {name}")
             print(f"FAIL {name}")
             for problem in problems[:40]:
                 print(f"  {problem}")
@@ -3025,6 +3032,8 @@ def main():
         if not args.skip_thread_checks and (not args.shard or args.shard[0] == 1):
             failures += thread_checks(args, credentials, Path(temporary) / "thread")
         failures += provider_turns(args, credentials)
+    if failures:
+        print(f"{failures} unexpected result(s):", *(f"  {label}" for label in UNEXPECTED), sep="\n")
     return int(failures != 0)
 
 
