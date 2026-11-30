@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safely switch a running standalone T3 server between TypeScript and Rust."""
+"""Safely switch a running T3 server (standalone or desktop-managed) between TypeScript and Rust."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import signal
 import shutil
 import socket
@@ -15,7 +17,9 @@ import sys
 import tempfile
 import time
 from typing import NoReturn
-from urllib.request import urlopen
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).resolve().parent
@@ -34,7 +38,9 @@ if not STATE_ROOT.exists() and _LEGACY_STATE_ROOT.exists():
 STATE_PATH = STATE_ROOT / "state.json"
 ARGV_PATH = STATE_ROOT / "original.argv"
 ENV_PATH = STATE_ROOT / "original.env"
+DESKTOP_ENV_PATH = STATE_ROOT / "desktop.env"
 LOG_PATH = STATE_ROOT / "rust-server.log"
+DESKTOP_LOG_PATH = STATE_ROOT / "desktop-relaunch.log"
 # SERVER_EXIT_CODE_STATE_DIR_OWNED: another server holds userdata/server-owner.sqlite.
 EXIT_STATE_DIR_OWNED = 78
 SYSTEMD_UNIT_SUFFIX = ".service"
@@ -43,6 +49,26 @@ SYSTEMD_UNIT_SUFFIX = ".service"
 # a desktop update restart. The next server then starts the stored, confirmed tunnel at
 # once instead of provisioning a new one, which takes tens of seconds to route.
 TUNNEL_HANDOFF_MARKER = Path("runtime") / "desktop-update-restart"
+INTERACTIVE_SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "tmux", "screen", "sshd"}
+ADMINISTRATIVE_SCOPES = [
+    "orchestration:read",
+    "orchestration:operate",
+    "settings:write",
+    "providers:manage",
+    "environment:maintain",
+    "preview:operate",
+    "diagnostics:read",
+    "terminal:read",
+    "terminal:operate",
+    "source-control:write",
+    "filesystem:read",
+    "filesystem:write",
+    "relay:read",
+    "access:read",
+    "access:write",
+    "relay:write",
+    "relay:configure",
+]
 
 
 class SwitchError(RuntimeError):
@@ -153,6 +179,16 @@ def process_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    if sys.platform.startswith("linux"):
+        try:
+            stat = (Path("/proc") / str(pid) / "stat").read_text()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        after_name = stat.rsplit(")", 1)[-1].split()
+        if after_name and after_name[0] == "Z":
+            return False
     return True
 
 
@@ -173,7 +209,13 @@ def linux_process(pid: int) -> dict[str, object] | None:
         parent = int(after_name[1]) if len(after_name) > 1 else 0
     except (FileNotFoundError, PermissionError, OSError, ValueError):
         return None
-    return {"argv": argv, "cwd": cwd, "environment": environment, "parent": parent}
+    return {
+        "argv": argv,
+        "command": " ".join(argv),
+        "cwd": cwd,
+        "environment": environment,
+        "parent": parent,
+    }
 
 
 def systemd_scope_for_cgroup(path: str) -> str | None:
@@ -297,21 +339,24 @@ def systemd_remask(service: dict[str, object], state: dict[str, object]) -> None
         pass
 
 
-def portable_process(pid: int) -> dict[str, object] | None:
+def portable_process(pid: int, require_cwd: bool = True) -> dict[str, object] | None:
     if sys.platform.startswith("linux"):
         return linux_process(pid)
     if sys.platform != "darwin":
         return None
     command = command_output(["ps", "-ww", "-p", str(pid), "-o", "command="])
     parent = command_output(["ps", "-p", str(pid), "-o", "ppid="])
-    cwd_output = command_output(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"])
-    if not command or not parent:
+    if not command or not parent or not parent.isdigit():
         return None
+    cwd_output = command_output(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"])
     cwd = next((line[1:] for line in (cwd_output or "").splitlines() if line.startswith("n")), None)
     if not cwd:
-        return None
+        if require_cwd:
+            return None
+        cwd = str(Path.home())
     return {
         "argv": command.split(),
+        "command": command,
         "cwd": cwd,
         "environment": dict(os.environ),
         "parent": int(parent),
@@ -319,10 +364,17 @@ def portable_process(pid: int) -> dict[str, object] | None:
 
 
 def process_description(pid: int) -> str:
-    info = portable_process(pid)
+    info = portable_process(pid, require_cwd=False)
     if info is None:
         return f"PID {pid} (details unavailable)"
-    return f"PID {pid}: {' '.join(info['argv'])}"
+    command = str(info.get("command") or " ".join(info["argv"]))
+    return f"PID {pid}: {command}"
+
+
+def macos_app_bundle(command: str) -> str | None:
+    """Return the enclosing `.app` bundle path for a macOS command line, if any."""
+    match = re.match(r"^(.+?\.app)/Contents/", command.strip())
+    return match.group(1) if match else None
 
 
 def runtime_roots(extra: list[Path] | None = None) -> list[Path]:
@@ -406,36 +458,111 @@ def runtime_paths() -> list[Path]:
 
 
 def is_typescript_server(argv: list[str]) -> bool:
+    if not argv:
+        return False
     text = " ".join(argv).lower()
     if "t3code-server" in text:
         return False
-    markers = (
+    server_entries = (
         "apps/server/src/bin.ts",
         "apps/server/dist/bin.mjs",
         "server/src/bin.ts",
         "server/dist/bin.mjs",
+    )
+    if any(marker in text for marker in server_entries):
+        return True
+    # On macOS, a `.app` path containing spaces like `/Applications/T3 Code (Beta).app/...`
+    # splits into `argv[0] == "/Applications/T3"`, which must not match the `t3` CLI binary.
+    if ".app/contents/" in text:
+        return False
+    cli_markers = (
         " t3 serve",
         " t3 up",
         "/bin/t3",
         "\\bin\\t3",
     )
-    return any(marker in text for marker in markers) or Path(argv[0]).name.lower() in {"t3", "t3.exe"}
+    return any(marker in text for marker in cli_markers) or Path(argv[0]).name.lower() in {"t3", "t3.exe"}
 
 
-def managed_ancestor(pid: int) -> str | None:
+def is_interactive_shell(info: dict[str, object]) -> bool:
+    argv = info.get("argv")
+    if not isinstance(argv, list) or not argv:
+        return False
+    name = Path(str(argv[0])).name.lstrip("-").lower()
+    return name in INTERACTIVE_SHELLS
+
+
+def is_desktop_process(info: dict[str, object]) -> bool:
+    if is_interactive_shell(info):
+        return False
+    argv = info.get("argv")
+    argv_list = [str(arg) for arg in argv] if isinstance(argv, list) else []
+    command = str(info.get("command") or " ".join(argv_list)).lower()
+    if ".app/contents/" in command and any(
+        marker in command for marker in ("t3 code", "t3code", "electron")
+    ):
+        return True
+    if argv_list:
+        exe = argv_list[0].lower()
+        if any(marker in exe for marker in ("electron", "t3 code", "t3code", "t3-code")):
+            return True
+        if any(
+            marker in arg.lower()
+            for arg in argv_list[:2]
+            for marker in ("t3-code-desktop", "apps/desktop/")
+        ):
+            return True
+    environment = info.get("environment")
+    if isinstance(environment, dict):
+        appimage = str(environment.get("APPIMAGE", "")).lower()
+        if appimage and "t3" in appimage:
+            return True
+    return False
+
+
+def managed_desktop_ancestor(pid: int) -> dict[str, object] | None:
+    """Return metadata for the outermost T3 Code Desktop process owning ``pid``."""
     seen: set[int] = set()
     current = pid
+    matched: tuple[int, dict[str, object]] | None = None
     while current and current not in seen:
         seen.add(current)
-        info = portable_process(current)
+        info = portable_process(current, require_cwd=False)
         if info is None:
             break
         if current != pid:
-            text = " ".join(info["argv"]).lower()
-            if any(marker in text for marker in ("electron", "t3 code", "t3code.app", "desktop")):
-                return process_description(current)
+            if is_interactive_shell(info):
+                break
+            if is_desktop_process(info):
+                matched = (current, info)
+            elif matched is not None:
+                break
         current = int(info["parent"])
-    return None
+    if matched is None:
+        return None
+    desktop_pid, info = matched
+    command = str(info.get("command") or " ".join(info["argv"]))
+    environment = info.get("environment")
+    app_image = None
+    if sys.platform.startswith("linux") and isinstance(environment, dict):
+        raw_appimage = environment.get("APPIMAGE")
+        if isinstance(raw_appimage, str) and raw_appimage:
+            app_image = raw_appimage
+    return {
+        "pid": desktop_pid,
+        "description": f"PID {desktop_pid}: {command}",
+        "command": command,
+        "argv": list(info["argv"]),
+        "cwd": str(info.get("cwd") or Path.home()),
+        "appBundle": macos_app_bundle(command) if sys.platform == "darwin" else None,
+        "appImage": app_image,
+        "environment": dict(environment) if isinstance(environment, dict) else {},
+    }
+
+
+def managed_ancestor(pid: int) -> str | None:
+    ancestor = managed_desktop_ancestor(pid)
+    return str(ancestor["description"]) if ancestor is not None else None
 
 
 def origin(runtime: dict[str, object]) -> tuple[str, str, int]:
@@ -520,10 +647,10 @@ def discover() -> dict[str, object]:
 
     if len(candidates) > 1:
         details = "; ".join(process_description(int(item["pid"])) for item in candidates)
-        fail(f"more than one live standalone T3 server was found. Stop one first. Found {details}")
+        fail(f"more than one live T3 server was found. Stop one first. Found {details}")
     if not candidates:
         fail(
-            "no live standalone TypeScript T3 server was found. The server must be running and publish "
+            "no live TypeScript T3 server was found. The server must be running and publish "
             "a valid server-runtime.json. Set T3CODE_HOME before retrying if it uses a custom T3 home."
         )
     candidate = candidates[0]
@@ -534,12 +661,344 @@ def discover() -> dict[str, object]:
             "the discovered T3 server is managed by a background service, but its service unit could not be "
             "identified. Stop or uninstall that service first so it cannot restart the TypeScript server during the switch"
         )
-    if candidate["info"]["environment"].get("T3CODE_MODE") == "desktop":
-        fail("the discovered server is running in desktop mode and may be restarted by T3 Code. Quit the desktop app first")
-    ancestor = managed_ancestor(int(candidate["pid"]))
-    if ancestor:
-        fail(f"the discovered server belongs to a managed desktop process ({ancestor}). Quit T3 Code first")
+    desktop_app = managed_desktop_ancestor(int(candidate["pid"]))
+    if desktop_app is not None:
+        candidate["desktopApp"] = desktop_app
+        candidate["desktopSettingsPath"] = str(Path(str(candidate["runtime_path"])).parent / "desktop-settings.json")
+    elif candidate["info"]["environment"].get("T3CODE_MODE") == "desktop":
+        fail(
+            "the discovered server is running in desktop mode, but its T3 Code Desktop parent process "
+            "could not be identified. Quit T3 Code first"
+        )
     return candidate
+
+
+def resolve_settings_target(path: Path) -> Path:
+    try:
+        return path.resolve() if path.is_symlink() else path
+    except OSError:
+        return path
+
+
+def read_desktop_settings(path: Path) -> tuple[bool, dict[str, object]]:
+    if not path.exists():
+        return False, {}
+    try:
+        parsed = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        fail(f"cannot read desktop settings at {path}: {error}")
+    if not isinstance(parsed, dict):
+        fail(f"desktop settings at {path} is not a JSON object; refusing to modify it")
+    return True, parsed
+
+
+def write_desktop_settings(path: Path, data: dict[str, object]) -> None:
+    target = resolve_settings_target(path)
+    mode = 0o600
+    if target.exists():
+        try:
+            mode = target.stat().st_mode & 0o777
+        except OSError:
+            mode = 0o600
+    atomic_write(target, (json.dumps(data, indent=2) + "\n").encode(), mode=mode)
+
+
+def disable_desktop_local_environment(path: Path) -> dict[str, object]:
+    """Set `localEnvironmentEnabled: false` in `desktop-settings.json`, preserving other keys."""
+    existed, data = read_desktop_settings(path)
+    had_key = "localEnvironmentEnabled" in data
+    previous_value = data.get("localEnvironmentEnabled") if had_key else None
+    data["localEnvironmentEnabled"] = False
+    write_desktop_settings(path, data)
+    return {
+        "existed": existed,
+        "hadKey": had_key,
+        "previousValue": previous_value,
+    }
+
+
+def restore_desktop_local_environment(path: Path, saved: dict[str, object]) -> None:
+    """Restore only `localEnvironmentEnabled` in `desktop-settings.json`, keeping other changes."""
+    existed, data = read_desktop_settings(path)
+    if not existed:
+        if saved.get("hadKey") and saved.get("previousValue") is not None:
+            write_desktop_settings(path, {"localEnvironmentEnabled": saved["previousValue"]})
+        return
+    if saved.get("hadKey"):
+        data["localEnvironmentEnabled"] = saved.get("previousValue")
+    else:
+        data.pop("localEnvironmentEnabled", None)
+    if not data and not saved.get("existed"):
+        resolve_settings_target(path).unlink(missing_ok=True)
+    else:
+        write_desktop_settings(path, data)
+
+
+def confirm_desktop_restart(message: str, assume_yes: bool = False) -> None:
+    if assume_yes:
+        return
+    if not sys.stdin.isatty():
+        fail(f"{message} Re-run interactively or pass --yes to allow quitting and relaunching T3 Code.")
+    print(message, flush=True)
+    try:
+        answer = input("Quit T3 Code and continue? [y/N] ").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer not in {"y", "yes"}:
+        fail("cancelled; T3 Code was left running")
+
+
+def find_running_desktop_pids(desktop_app: dict[str, object], base_dir: str | None = None) -> list[int]:
+    """Find live main Electron process PID(s) matching the recorded T3 Code Desktop app."""
+    if sys.platform == "darwin":
+        output = command_output(["ps", "-eo", "pid=,ppid=,command="])
+        if not output:
+            return []
+        app_bundle = desktop_app.get("appBundle")
+        saved_command = str(desktop_app.get("command") or "").strip()
+        matched: dict[int, int] = {}
+        for line in output.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                continue
+            pid, ppid, cmd = int(parts[0]), int(parts[1]), parts[2].strip()
+            if pid == os.getpid() or "--type=" in cmd or is_typescript_server(cmd.split()):
+                continue
+            if isinstance(app_bundle, str) and app_bundle:
+                if not cmd.startswith(f"{app_bundle}/Contents/MacOS/"):
+                    continue
+            elif saved_command:
+                if cmd != saved_command and not cmd.startswith(saved_command + " "):
+                    continue
+            else:
+                continue
+            matched[pid] = ppid
+        return sorted(pid for pid, ppid in matched.items() if ppid not in matched)
+
+    if sys.platform.startswith("linux"):
+        app_image = desktop_app.get("appImage")
+        saved_argv = desktop_app.get("argv")
+        target_exe = str(saved_argv[0]) if isinstance(saved_argv, list) and saved_argv else None
+        script_arg = (
+            str(saved_argv[1])
+            if isinstance(saved_argv, list)
+            and len(saved_argv) >= 2
+            and target_exe
+            and Path(target_exe).name.lower().startswith(("python", "node", "sh", "bash"))
+            else None
+        )
+        matched = {}
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == os.getpid():
+                continue
+            info = linux_process(pid)
+            if info is None:
+                continue
+            argv = info["argv"]
+            if not argv or is_typescript_server(argv) or any(arg.startswith("--type=") for arg in argv[1:]):
+                continue
+            env = info["environment"]
+            if isinstance(app_image, str) and app_image:
+                if env.get("APPIMAGE") != app_image:
+                    continue
+            elif target_exe:
+                if argv[0] != target_exe:
+                    continue
+                if script_arg is not None and (len(argv) < 2 or argv[1] != script_arg):
+                    continue
+            else:
+                continue
+            if base_dir:
+                process_home = Path(str(env.get("T3CODE_HOME") or (Path.home() / ".t3"))).expanduser()
+                if process_home != Path(base_dir).expanduser():
+                    continue
+            matched[pid] = int(info["parent"])
+        return sorted(pid for pid, ppid in matched.items() if ppid not in matched)
+
+    return []
+
+
+def quit_desktop(desktop_pids: list[int], backend_pid: int | None = None, base_dir: object = None) -> None:
+    """Gracefully quit T3 Code Desktop via SIGTERM and wait for it (and its backend) to exit."""
+    marker = mark_tunnel_handoff(base_dir) if base_dir else None
+    try:
+        for pid in desktop_pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                fail(f"cannot stop T3 Code Desktop process {pid}. Run this command as the same user that started T3")
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if not any(process_alive(pid) for pid in desktop_pids):
+                break
+            time.sleep(0.25)
+        still_alive = [pid for pid in desktop_pids if process_alive(pid)]
+        if still_alive:
+            pids_text = ", ".join(str(pid) for pid in still_alive)
+            fail(f"T3 Code Desktop (PID {pids_text}) did not exit within 30 seconds. Quit T3 Code manually and retry")
+        if backend_pid is not None and process_alive(backend_pid):
+            stop(backend_pid, "TypeScript")
+    finally:
+        clear_tunnel_handoff(marker)
+
+
+def create_desktop_pairing_url(
+    host: str, port: int, bootstrap_credential: str, state_dir_name: str
+) -> tuple[str, str] | None:
+    """Mint a single-use pairing URL from Ferrum so T3 Code Desktop can reconnect immediately."""
+    url_host = f"[{host}]" if ":" in host else host
+    base_url = f"http://{url_host}:{port}"
+    try:
+        token_body = urlencode(
+            {
+                "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                "subject_token": bootstrap_credential,
+                "subject_token_type": "urn:t3:params:oauth:token-type:environment-bootstrap",
+                "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                "client_label": "Ferrum Installer",
+            }
+        ).encode()
+        token_request = Request(
+            f"{base_url}/oauth/token",
+            data=token_body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urlopen(token_request, timeout=5) as response:
+            token_data = json.loads(response.read().decode())
+        access_token = token_data.get("access_token")
+        if not isinstance(access_token, str) or not access_token:
+            return None
+        pair_body = json.dumps(
+            {
+                "label": "T3 Code Desktop",
+                "scopes": ADMINISTRATIVE_SCOPES,
+            }
+        ).encode()
+        pair_request = Request(
+            f"{base_url}/api/auth/pairing-token",
+            data=pair_body,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(pair_request, timeout=5) as response:
+            pair_data = json.loads(response.read().decode())
+        credential = pair_data.get("credential")
+        if not isinstance(credential, str) or not credential:
+            return None
+    except (HTTPError, URLError, OSError, ValueError):
+        return None
+    pairing_url = f"{base_url}/pair#token={credential}"
+    scheme = "t3code-dev" if state_dir_name == "dev" else "t3code"
+    app_link = f"{scheme}://pair?{urlencode([('pairingUrl', pairing_url)])}"
+    return pairing_url, app_link
+
+
+def load_saved_desktop_environment() -> dict[str, str]:
+    if not DESKTOP_ENV_PATH.exists():
+        return dict(os.environ)
+    try:
+        raw = DESKTOP_ENV_PATH.read_bytes()
+    except OSError:
+        return dict(os.environ)
+    result: dict[str, str] = {}
+    for item in raw.split(b"\0"):
+        if b"=" not in item:
+            continue
+        key, value = item.split(b"=", 1)
+        result[key.decode(errors="strict")] = value.decode(errors="strict")
+    return result or dict(os.environ)
+
+
+def relaunch_desktop(
+    desktop_app: dict[str, object], base_dir: str | None = None, app_link: str | None = None
+) -> int | None:
+    """Relaunch T3 Code Desktop, optionally opening a pairing deep link."""
+    app_bundle = desktop_app.get("appBundle")
+    if sys.platform == "darwin" and isinstance(app_bundle, str) and app_bundle:
+        if not Path(app_bundle).exists():
+            fail(f"T3 Code Desktop app bundle is no longer available: {app_bundle}")
+        launch_env = dict(os.environ)
+        if base_dir and Path(base_dir).expanduser() != (Path.home() / ".t3").expanduser():
+            launch_env["T3CODE_HOME"] = base_dir
+        if app_link:
+            result = subprocess.run(
+                ["open", "-a", app_bundle, app_link],
+                env=launch_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            if result.returncode == 0:
+                return None
+        result = subprocess.run(
+            ["open", "-a", app_bundle],
+            env=launch_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            detail = f": {result.stdout.strip()}" if result.stdout.strip() else ""
+            fail(f"could not relaunch T3 Code Desktop ({app_bundle}){detail}")
+        return None
+
+    launch_env = load_saved_desktop_environment()
+    if base_dir and Path(base_dir).expanduser() != (Path.home() / ".t3").expanduser():
+        launch_env.setdefault("T3CODE_HOME", base_dir)
+    app_image = desktop_app.get("appImage")
+    if isinstance(app_image, str) and app_image:
+        launch_argv = [app_image]
+    else:
+        raw_argv = [str(arg) for arg in (desktop_app.get("argv") or [])]
+        if not raw_argv:
+            fail("saved T3 Code Desktop command is empty")
+        launch_argv = raw_argv[:1] + [
+            arg for arg in raw_argv[1:] if not arg.lower().startswith(("t3code:", "t3code-dev:"))
+        ]
+    if app_link:
+        launch_argv.append(app_link)
+    cwd = str(desktop_app.get("cwd") or Path.home())
+    if not Path(cwd).is_dir():
+        cwd = str(Path.home())
+    process = start_process(launch_argv, launch_env, cwd, DESKTOP_LOG_PATH)
+    return process.pid
+
+
+def wait_for_desktop_server(
+    runtime_path: Path, previous_pid: int | None, timeout: float = 30.0
+) -> tuple[int, str, int]:
+    """Wait for T3 Code Desktop to start its built-in TypeScript server."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        runtime = read_json(runtime_path)
+        if runtime is not None:
+            pid = runtime.get("pid")
+            if isinstance(pid, int) and pid != previous_pid and process_alive(pid):
+                info = portable_process(pid, require_cwd=False)
+                if info is not None and is_typescript_server(info["argv"]):
+                    try:
+                        bind_host, health_host, port = origin(runtime)
+                    except SwitchError:
+                        bind_host = health_host = ""
+                        port = 0
+                    if port and health(health_host, port, require_ok=False):
+                        return pid, bind_host, port
+        time.sleep(0.25)
+    fail(
+        f"T3 Code Desktop did not start its built-in TypeScript server within {int(timeout)} seconds "
+        f"({runtime_path})"
+    )
 
 
 def wait_for_exit(pid: int, timeout: float = 30.0) -> bool:
@@ -620,6 +1079,17 @@ def read_bytes(path: Path) -> bytes:
         fail(f"cannot read {path}: {error}")
 
 
+def cleanup_switch_state(state: dict[str, object] | None = None) -> None:
+    if isinstance(state, dict):
+        backup = state.get("runtimeBackup")
+        if isinstance(backup, str):
+            Path(backup).unlink(missing_ok=True)
+    STATE_PATH.unlink(missing_ok=True)
+    ARGV_PATH.unlink(missing_ok=True)
+    ENV_PATH.unlink(missing_ok=True)
+    DESKTOP_ENV_PATH.unlink(missing_ok=True)
+
+
 def save_original(candidate: dict[str, object]) -> None:
     info = candidate["info"]
     argv = info["argv"]
@@ -629,6 +1099,19 @@ def save_original(candidate: dict[str, object]) -> None:
     if not environment:
         fail("the running server environment could not be captured safely")
     runtime_path = Path(candidate["runtime_path"])
+    desktop_app = candidate.get("desktopApp")
+    desktop_managed = isinstance(desktop_app, dict)
+    saved_desktop_app = None
+    if desktop_managed:
+        saved_desktop_app = {
+            "pid": desktop_app["pid"],
+            "description": desktop_app["description"],
+            "command": desktop_app["command"],
+            "argv": desktop_app["argv"],
+            "cwd": desktop_app["cwd"],
+            "appBundle": desktop_app.get("appBundle"),
+            "appImage": desktop_app.get("appImage"),
+        }
     state = {
         "version": 1,
         "mode": "switching",
@@ -641,24 +1124,31 @@ def save_original(candidate: dict[str, object]) -> None:
         "originalCwd": info["cwd"],
         "service": candidate.get("service"),
         "serviceAction": "running" if candidate.get("service") else None,
+        "desktopManaged": desktop_managed,
+        "desktopApp": saved_desktop_app,
+        "desktopSettingsPath": candidate.get("desktopSettingsPath"),
+        "desktopSettingsSaved": None,
+        "desktopSettingsModified": False,
         "rustPid": None,
         "rustStartedAt": None,
     }
     atomic_write(ARGV_PATH, b"\0".join(str(item).encode() for item in argv) + b"\0")
     atomic_write(ENV_PATH, b"\0".join(f"{key}={value}".encode() for key, value in environment.items()) + b"\0")
+    if desktop_managed and isinstance(desktop_app.get("environment"), dict) and desktop_app["environment"]:
+        atomic_write(
+            DESKTOP_ENV_PATH,
+            b"\0".join(f"{key}={value}".encode() for key, value in desktop_app["environment"].items()) + b"\0",
+        )
     try:
         atomic_write(STATE_PATH, (json.dumps(state, separators=(",", ":")) + "\n").encode())
     except BaseException:
-        ARGV_PATH.unlink(missing_ok=True)
-        ENV_PATH.unlink(missing_ok=True)
+        cleanup_switch_state()
         raise
     backup = runtime_path.with_name("server-runtime.json.rust-switch-backup")
     try:
         atomic_write(backup, read_bytes(runtime_path))
     except SwitchError:
-        STATE_PATH.unlink(missing_ok=True)
-        ARGV_PATH.unlink(missing_ok=True)
-        ENV_PATH.unlink(missing_ok=True)
+        cleanup_switch_state()
         raise
     state["runtimeBackup"] = str(backup)
     atomic_json(STATE_PATH, state)
@@ -777,7 +1267,9 @@ def wait_for_rust_runtime(path: Path, pid: int, port: int, timeout: float = 10.0
         fail(f"{path} names the Rust server but has no ownerId. Rebuild the Rust server from a current checkout")
 
 
-def launch_rust(state: dict[str, object]) -> subprocess.Popen[bytes]:
+def launch_rust(
+    state: dict[str, object], bootstrap_credential: str | None = None
+) -> subprocess.Popen[bytes]:
     binary = ROOT / "target" / "release" / "t3code-server"
     if not binary.exists():
         fail(f"Rust build completed without producing {binary}")
@@ -785,14 +1277,29 @@ def launch_rust(state: dict[str, object]) -> subprocess.Popen[bytes]:
     environment["T3CODE_HOME"] = str(state["baseDir"])
     environment["T3CODE_HOST"] = str(state["host"])
     environment["T3CODE_PORT"] = str(state["port"])
-    environment["T3CODE_MODE"] = environment.get("T3CODE_MODE", "web")
+    if state.get("desktopManaged") or environment.get("T3CODE_MODE") == "desktop":
+        environment["T3CODE_MODE"] = "web"
+    else:
+        environment["T3CODE_MODE"] = environment.get("T3CODE_MODE", "web")
     environment["T3CODE_NO_BROWSER"] = "true"
-    environment.pop("T3CODE_BOOTSTRAP_FD", None)
-    environment.pop("T3CODE_BOOTSTRAP_CREDENTIAL", None)
+    for key in (
+        "T3CODE_BOOTSTRAP_FD",
+        "T3CODE_BOOTSTRAP_CREDENTIAL",
+        "ELECTRON_RUN_AS_NODE",
+        "T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING",
+    ):
+        environment.pop(key, None)
+    if bootstrap_credential:
+        environment["T3CODE_BOOTSTRAP_CREDENTIAL"] = bootstrap_credential
+    state_dir = Path(str(state["runtimePath"])).parent
+    dir_args = (
+        ["--base-dir", str(state["baseDir"])]
+        if state_dir.name == "userdata"
+        else ["--data-dir", str(state_dir)]
+    )
     argv = [
         str(binary),
-        "--base-dir",
-        str(state["baseDir"]),
+        *dir_args,
         "--host",
         str(state["host"]),
         "--port",
@@ -842,10 +1349,10 @@ def build_rust() -> None:
     print("Building the Rust server in release mode…", flush=True)
     result = subprocess.run([cargo, "build", "--locked", "--release"], cwd=ROOT, check=False)
     if result.returncode != 0:
-        fail("cargo build failed. The TypeScript server is still stopped, so run ./install --original to restore it")
+        fail("cargo build failed. The running TypeScript server was not stopped.")
 
 
-def rust_switch() -> None:
+def rust_switch(assume_yes: bool = False) -> None:
     if STATE_PATH.exists():
         saved = read_json(STATE_PATH)
         if saved and saved.get("mode") == "rust":
@@ -860,33 +1367,83 @@ def rust_switch() -> None:
     blocker = disk_space_blocker(Path(str(candidate["runtime_path"])).parent.parent)
     if blocker:
         fail(f"{blocker} Free up disk space and try again. The TypeScript server was not stopped.")
+    desktop_app = candidate.get("desktopApp")
+    desktop_managed = isinstance(desktop_app, dict)
+    if desktop_managed:
+        settings_path = str(candidate["desktopSettingsPath"])
+        confirm_desktop_restart(
+            f"T3 Code Desktop is running its built-in local server ({desktop_app['description']}).\n"
+            f"Switching to Ferrum requires quitting T3 Code, disabling its built-in local environment in "
+            f"{settings_path}, starting Ferrum on {candidate['host']}:{candidate['port']}, and relaunching T3 Code.",
+            assume_yes=assume_yes,
+        )
     build_rust()
     save_original(candidate)
     state = read_json(STATE_PATH)
     assert state is not None
+    desktop_was_quit = False
+    pairing_info: tuple[str, str] | None = None
     try:
-        service = state.get("service")
-        if isinstance(service, dict):
-            systemd_prepare(service, state)
-        if process_alive(int(candidate["pid"])):
-            marker = mark_tunnel_handoff(state.get("baseDir"))
-            try:
-                stop(int(candidate["pid"]), "TypeScript")
-            finally:
-                clear_tunnel_handoff(marker)
-        launch_rust(state)
+        if desktop_managed:
+            assert isinstance(desktop_app, dict)
+            quit_desktop(
+                [int(desktop_app["pid"])],
+                backend_pid=int(candidate["pid"]),
+                base_dir=state.get("baseDir"),
+            )
+            desktop_was_quit = True
+            settings_path_obj = Path(str(state["desktopSettingsPath"]))
+            saved_settings = disable_desktop_local_environment(settings_path_obj)
+            state["desktopSettingsSaved"] = saved_settings
+            state["desktopSettingsModified"] = True
+            atomic_json(STATE_PATH, state)
+            bootstrap_credential = secrets.token_urlsafe(32)
+            launch_rust(state, bootstrap_credential=bootstrap_credential)
+            pairing_info = create_desktop_pairing_url(
+                str(state.get("healthHost", state["host"])),
+                int(state["port"]),
+                bootstrap_credential,
+                Path(str(state["runtimePath"])).parent.name,
+            )
+            relaunched_pid = relaunch_desktop(
+                desktop_app,
+                base_dir=str(state["baseDir"]),
+                app_link=pairing_info[1] if pairing_info else None,
+            )
+            if relaunched_pid is not None and isinstance(state.get("desktopApp"), dict):
+                state["desktopApp"]["relaunchedPid"] = relaunched_pid
+                atomic_json(STATE_PATH, state)
+        else:
+            service = state.get("service")
+            if isinstance(service, dict):
+                systemd_prepare(service, state)
+            if process_alive(int(candidate["pid"])):
+                marker = mark_tunnel_handoff(state.get("baseDir"))
+                try:
+                    stop(int(candidate["pid"]), "TypeScript")
+                finally:
+                    clear_tunnel_handoff(marker)
+            launch_rust(state)
     except SwitchError as error:
+        if desktop_managed and not desktop_was_quit:
+            cleanup_switch_state(state)
+            raise
         try:
-            restore_original(state, rollback=True)
+            restore_original(state, rollback=True, assume_yes=True)
         except SwitchError as rollback_error:
             fail(f"Rust switch failed: {error}. Automatic restoration also failed: {rollback_error}")
         raise
     print(f"Rust T3 server is active at {state['host']}:{state['port']} (PID {state['rustPid']}).")
+    if desktop_managed:
+        print(
+            f"Disabled T3 Code Desktop's built-in local environment in {state['desktopSettingsPath']} "
+            "and relaunched T3 Code Desktop."
+        )
+        if pairing_info:
+            print(f"Pairing URL (opened in T3 Code Desktop): {pairing_info[0]}")
 
 
-def restore_original(state: dict[str, object], rollback: bool = False) -> None:
-    if state.get("mode") not in {"switching", "rust"}:
-        fail("the saved switch state is not an active Rust installation")
+def stop_rust_server(state: dict[str, object]) -> None:
     rust_pid = state.get("rustPid")
     if isinstance(rust_pid, int) and process_alive(rust_pid):
         marker = mark_tunnel_handoff(state.get("baseDir"))
@@ -907,6 +1464,103 @@ def restore_original(state: dict[str, object], rollback: bool = False) -> None:
     runtime = read_json(runtime_path)
     if runtime and runtime.get("pid") == rust_pid:
         runtime_path.unlink(missing_ok=True)
+
+
+def restore_desktop_original(
+    state: dict[str, object], rollback: bool = False, assume_yes: bool = False
+) -> None:
+    desktop_app = state.get("desktopApp")
+    if not isinstance(desktop_app, dict):
+        fail("the saved switch state is missing T3 Code Desktop metadata")
+    settings_path_str = state.get("desktopSettingsPath")
+    if not isinstance(settings_path_str, str) or not settings_path_str:
+        fail("the saved switch state is missing the desktop settings path")
+    settings_path = Path(settings_path_str)
+    base_dir = str(state["baseDir"]) if isinstance(state.get("baseDir"), str) else None
+    runtime_path = Path(str(state["runtimePath"]))
+    rust_pid = state.get("rustPid") if isinstance(state.get("rustPid"), int) else None
+
+    if not rollback:
+        running_pids = find_running_desktop_pids(desktop_app, base_dir=base_dir)
+        if running_pids:
+            details = "; ".join(process_description(pid) for pid in running_pids)
+            confirm_desktop_restart(
+                f"T3 Code Desktop is currently running ({details}).\n"
+                f"Restoring T3 Code's built-in TypeScript server requires quitting T3 Code, stopping Ferrum, "
+                f"re-enabling its built-in local environment in {settings_path}, and relaunching T3 Code.",
+                assume_yes=assume_yes,
+            )
+            quit_desktop(running_pids)
+
+    stop_rust_server(state)
+    saved_settings = state.get("desktopSettingsSaved")
+    if state.get("desktopSettingsModified") and isinstance(saved_settings, dict):
+        restore_desktop_local_environment(settings_path, saved_settings)
+        state["desktopSettingsModified"] = False
+        atomic_json(STATE_PATH, state)
+
+    try:
+        relaunch_desktop(desktop_app, base_dir=base_dir)
+        process_pid, bind_host, port = wait_for_desktop_server(runtime_path, rust_pid)
+    except SwitchError as restore_error:
+        if not rollback:
+            # Roll back to Ferrum when restoring the desktop-managed TypeScript server fails.
+            running_after = find_running_desktop_pids(desktop_app, base_dir=base_dir)
+            if running_after:
+                try:
+                    quit_desktop(running_after)
+                except SwitchError:
+                    pass
+            try:
+                new_saved = disable_desktop_local_environment(settings_path)
+                if not isinstance(state.get("desktopSettingsSaved"), dict):
+                    state["desktopSettingsSaved"] = new_saved
+                state["desktopSettingsModified"] = True
+                state["mode"] = "rust"
+                atomic_json(STATE_PATH, state)
+                bootstrap_credential = secrets.token_urlsafe(32)
+                launch_rust(state, bootstrap_credential=bootstrap_credential)
+                pairing_info = create_desktop_pairing_url(
+                    str(state.get("healthHost", state["host"])),
+                    int(state["port"]),
+                    bootstrap_credential,
+                    runtime_path.parent.name,
+                )
+                relaunch_desktop(
+                    desktop_app,
+                    base_dir=base_dir,
+                    app_link=pairing_info[1] if pairing_info else None,
+                )
+            except SwitchError as relaunch_error:
+                fail(
+                    f"restarting T3 Code Desktop's TypeScript server failed: {restore_error}. "
+                    f"Starting the Rust server again also failed: {relaunch_error}"
+                )
+            fail(
+                f"restarting T3 Code Desktop's TypeScript server failed, so the Rust server was started again: "
+                f"{restore_error}"
+            )
+        raise
+
+    cleanup_switch_state(state)
+    print(
+        f"Restored T3 Code Desktop's built-in local environment in {settings_path} "
+        "and relaunched T3 Code Desktop."
+    )
+    print(f"Original TypeScript T3 server is active at {bind_host}:{port} (PID {process_pid}).")
+
+
+def restore_original(
+    state: dict[str, object], rollback: bool = False, assume_yes: bool = False
+) -> None:
+    if state.get("mode") not in {"switching", "rust"}:
+        fail("the saved switch state is not an active Rust installation")
+    if state.get("desktopManaged") is True:
+        restore_desktop_original(state, rollback=rollback, assume_yes=assume_yes)
+        return
+    rust_pid = state.get("rustPid")
+    stop_rust_server(state)
+    runtime_path = Path(str(state["runtimePath"]))
     environment = load_saved_environment()
     argv = load_saved_argv()
     service = state.get("service")
@@ -959,12 +1613,7 @@ def restore_original(state: dict[str, object], rollback: bool = False) -> None:
         if original_runtime is not None:
             original_runtime["pid"] = process_pid
             atomic_json(runtime_path, original_runtime)
-    backup = state.get("runtimeBackup")
-    if isinstance(backup, str):
-        Path(backup).unlink(missing_ok=True)
-    STATE_PATH.unlink(missing_ok=True)
-    ARGV_PATH.unlink(missing_ok=True)
-    ENV_PATH.unlink(missing_ok=True)
+    cleanup_switch_state(state)
     print(f"Original TypeScript T3 server is active at {state['host']}:{state['port']} (PID {process_pid}).")
 
 
@@ -975,7 +1624,16 @@ def status() -> None:
         try:
             candidate = discover()
         except SwitchError as error:
-            print(f"No switchable standalone TypeScript server found: {error}")
+            print(f"No switchable TypeScript server found: {error}")
+            return
+        desktop_app = candidate.get("desktopApp")
+        if isinstance(desktop_app, dict):
+            print(
+                f"Desktop-managed TypeScript server found on {candidate['host']} "
+                f"at {candidate['healthHost']}:{candidate['port']} (PID {candidate['pid']})."
+            )
+            print(f"Managed by T3 Code Desktop ({desktop_app['description']}).")
+            print(f"Desktop settings: {candidate['desktopSettingsPath']}")
             return
         print(
             f"Standalone TypeScript server found on {candidate['host']} "
@@ -987,12 +1645,18 @@ def status() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Safely switch a running standalone T3 server between TypeScript and Rust."
+        description="Safely switch a running T3 server (standalone or desktop-managed) between TypeScript and Rust."
     )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--rust", action="store_true", help="build and start the Rust server")
     group.add_argument("--original", action="store_true", help="stop Rust and restore the TypeScript server")
     group.add_argument("--status", action="store_true", help="show the discovered server and switch state")
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="quit and relaunch T3 Code Desktop without prompting when switching a desktop-managed server",
+    )
     return parser.parse_args()
 
 
@@ -1004,12 +1668,12 @@ def main() -> int:
         status()
         return 0
     if args.rust:
-        rust_switch()
+        rust_switch(assume_yes=args.yes)
     else:
         state = read_json(STATE_PATH)
         if state is None:
             fail(f"no Rust switch is recorded at {STATE_PATH}. Run ./install --rust first")
-        restore_original(state)
+        restore_original(state, assume_yes=args.yes)
     return 0
 
 

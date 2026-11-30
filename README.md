@@ -36,7 +36,7 @@ target/debug/t3code-server --relay --listen 127.0.0.1:3774 --data-dir .t3
 
 ### Switch an existing server with `./install`
 
-From the repository root, `./install` temporarily replaces a running standalone TypeScript server with a Rust build and restores it later (Linux and macOS):
+From the repository root, `./install` temporarily replaces a running TypeScript server (standalone or T3 Code Desktop's built-in local server) with a Rust build and restores it later (Linux and macOS):
 
 ```bash
 ./install --status     # Show the discovered server and switch state
@@ -47,15 +47,16 @@ From the repository root, `./install` temporarily replaces a running standalone 
 How `./install --rust` works:
 - Discovers the live server via `server-runtime.json`, verifies `GET /` returns 2xx, and saves the original command, environment, working directory, and T3 home under `${XDG_STATE_HOME:-~/.local/state}/ferrum-switch` (override the parent directory with `FERRUM_SWITCH_STATE`; a switch saved under the older `t3code-rust-switch` directory is still honored).
 - Installs Rust via `rustup` if `cargo` is missing, builds a locked release binary, and starts `t3code-server` on the same host, port, and data directory.
+- When the server belongs to T3 Code Desktop, asks for permission to quit T3 Code (pass `--yes` / `-y` to skip the prompt), builds Rust while T3 Code is still running, quits T3 Code gracefully, sets `"localEnvironmentEnabled": false` in `desktop-settings.json`, starts Ferrum, and relaunches T3 Code with a one-time pairing link. `./install --original` reverses the flow: asks to quit T3 Code if running, stops Ferrum, restores `localEnvironmentEnabled` in `desktop-settings.json`, and relaunches T3 Code.
 - On Linux, stops, disables, and runtime-masks a discovered user `systemd` service while Rust is running; `./install --original` unmasks and restores it.
-- Restores the TypeScript server automatically if the Rust server fails to start.
+- Restores the TypeScript server (and `desktop-settings.json` / T3 Code Desktop) automatically if the Rust server fails to start.
 - Uses the reference update-restart marker (`runtime/desktop-update-restart`) on each switch so the T3 Connect managed tunnel hands over immediately instead of reprovisioning.
 - Logs at `info` by default (override with `RUST_LOG`) to `rust-server.log` in the switch state directory.
 
 Safety notes:
-- Run `./install --status` first on an unfamiliar machine, and quit the T3 desktop app before switching its server.
+- Run `./install --status` first on an unfamiliar machine.
 - Set `T3CODE_HOME` before running `./install` if your server uses a custom T3 home.
-- Refuses to act if it finds multiple live servers, a stale or incomplete runtime record, an unidentifiable background service, a desktop-managed server, or a missing original binary or working directory.
+- Refuses to act if it finds multiple live servers, a stale or incomplete runtime record, an unidentifiable background service, a desktop-mode server without an identifiable desktop parent process, or a missing original binary or working directory.
 - Refuses to switch, before building or stopping anything, when the T3 home or the database's directory has less than 64 MiB free, the floor the reference's service launcher keeps before it starts a server.
 
 ## Configuration
