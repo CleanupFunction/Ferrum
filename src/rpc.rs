@@ -1767,6 +1767,49 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             return reply;
         }
     }
+    // The project's folders (`WorkspaceFolders.list`) and a folder's scan (`.scan`).
+    if method == "workspace.listFolders" {
+        let id = params["projectId"].as_str().unwrap_or_default();
+        let project = {
+            let store = state.store.read().await;
+            store
+                .project_rows
+                .get(id)
+                .cloned()
+                .filter(|row| row["deletedAt"].is_null())
+                .or_else(|| {
+                    store
+                        .projects
+                        .get(id)
+                        .map(|p| json!({"workspaceRoot": p.path, "trackedFolders": []}))
+                })
+        };
+        let Some(project) = project else {
+            return Reply::Failure(json!({"_tag": "Fail", "error": {
+                "_tag": "WorkspaceFoldersError",
+                "operation": "list",
+                "detail": format!("Project {id} was not found."),
+            }}));
+        };
+        let root = project["workspaceRoot"].as_str().unwrap_or_default();
+        let tracked = project["trackedFolders"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let folders = crate::task_folders::list(std::path::Path::new(root), &tracked).await;
+        return Reply::Success(json!({"folders": folders}));
+    }
+    if method == "workspace.scanFolders" {
+        let root = params["workspaceRoot"].as_str().unwrap_or_default();
+        return match crate::task_folders::scan(root, 128).await {
+            Ok(scan) => Reply::Success(json!(scan)),
+            Err(detail) => Reply::Failure(json!({"_tag": "Fail", "error": {
+                "_tag": "WorkspaceFoldersError",
+                "operation": "scan",
+                "detail": detail,
+            }})),
+        };
+    }
     if method == "workspace.addTaskFolderRepository" {
         return add_task_folder_repository(state, params).await;
     }

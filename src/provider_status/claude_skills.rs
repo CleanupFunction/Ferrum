@@ -196,7 +196,7 @@ fn launch_arg_directories(launch_args: &str) -> Vec<String> {
 // Settings
 
 /// `fromLenientJson`: JSON with comments and trailing commas.
-pub(super) fn lenient_json(text: &str) -> Option<Value> {
+pub(crate) fn lenient_json(text: &str) -> Option<Value> {
     static COMMENTS: OnceLock<Regex> = OnceLock::new();
     static COMMAS: OnceLock<Regex> = OnceLock::new();
     let comments = COMMENTS
