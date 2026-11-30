@@ -51,6 +51,13 @@ pub fn is_acp(driver: &str) -> bool {
     matches!(driver, GROK | ACP_REGISTRY | ANTIGRAVITY | KIRO | FX)
 }
 
+/// Whether the reference's adapter for `driver` leaves a turn's open tools running when the turn
+/// fails: the ACP adapter (`finalizeTurn`), Pi's and OpenCode 1.x's settle them only on a completed
+/// or interrupted turn. Codex, Claude and Muse fail them; OpenCode 2 interrupts them.
+pub fn failed_turn_keeps_tools_running(driver: &str) -> bool {
+    is_acp(driver) || driver == PI || driver == OPENCODE
+}
+
 /// Whether the reference gives each of `driver`'s threads a provider
 /// session of its own, named after the thread and a random id (the ACP
 /// agents, Pi, OpenCode 1.x and Muse).

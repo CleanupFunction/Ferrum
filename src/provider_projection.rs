@@ -2413,9 +2413,9 @@ impl Thread {
         let background = driver == provider::CODEX && item.kind == "command_execution"
             // A native subagent keeps the status its own calls report.
             || item.kind == "subagent";
-        // The reference's ACP adapter settles open tools only when its turn completes or is
-        // interrupted (`finalizeTurn`): a failed turn leaves them running.
-        let acp = provider::is_acp(driver);
+        // The reference's ACP, Pi and OpenCode 1.x adapters settle open tools only when their
+        // turn completes or is interrupted: a failed turn leaves them running.
+        let acp = provider::failed_turn_keeps_tools_running(driver);
         let status = match (item.status.as_str(), ended) {
             ("pending" | "running" | "waiting", _) if cut.is_some() => "cancelled",
             ("running", Some(TurnStatus::Interrupted)) => "interrupted",
