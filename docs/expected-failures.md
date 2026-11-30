@@ -6,16 +6,16 @@ Counts are as of `main` `b8545ca` (#413 removed five Muse `live content` entries
 
 | File | Entries |
 | --- | --- |
-| [`scripts/client_thread_parity_xfail.json`](../scripts/client_thread_parity_xfail.json) | 100 |
+| [`scripts/client_thread_parity_xfail.json`](../scripts/client_thread_parity_xfail.json) | 101 |
 | [`scripts/provider_status_parity_xfail.json`](../scripts/provider_status_parity_xfail.json), [`scripts/client_rpc_parity_xfail.json`](../scripts/client_rpc_parity_xfail.json), [`scripts/shared_store_parity_xfail.json`](../scripts/shared_store_parity_xfail.json), [`scripts/parity_gaps.json`](../scripts/parity_gaps.json) | 0 |
 
-## Live provider turns (100 entries)
+## Live provider turns (101 entries)
 
 Most entries are on the strict `live` check, which compares the whole interleaved order of a live turn's events. That order also shows where each server's commit batches place one record's update among the others'. The `live content` check (#399) ignores that placement and compares each record's own transitions.
 
 | Group | Entries | What it means | Owner |
 | --- | --- | --- | --- |
-| Reference race | 46 | Marked `Racy:`. The reference itself varies (its provider commit batch #39502, reactors, timeouts); each entry gives its counts. Nothing to fix in Ferrum. | None |
+| Reference race | 47 | Marked `Racy:`. The reference itself varies (its provider commit batch #39502, reactors, timeouts); each entry gives its counts. Nothing to fix in Ferrum. | None |
 | Placement only | 32 | `live content` matches. Only where the provider session's and thread's updates land differs. The reference writes them as its adapter emits them, outside its provider commit batch, so their place among the batched snapshots is a race between the adapter and the batch (#412). | None |
 | Reference timing | 11 | Never seen matching, but what differs depends on the reference's timing: which lines one read of an ACP agent's output holds, when its text flush runs, whether its batch worker takes an item before its next state arrives, and where a thread update written outside the batch lands. Each entry says which. | None |
 | Real Ferrum gap | 1 | Ferrum does something the reference doesn't; see the table below. | Context handoff |
