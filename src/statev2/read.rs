@@ -2,7 +2,8 @@
 //! `projection_projects` and each thread's `OrchestrationV2ThreadProjection`
 //! from the `orchestration_v2_projection_*` tables, in the order the
 //! reference's `ProjectionStore.readCanonicalProjection` reads a whole thread
-//! (no window, no filter).
+//! (no window, no filter), or, for a window of it, with only that window's
+//! turn items and nodes read whole (`thread_window`).
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
@@ -154,9 +155,45 @@ fn payloads(conn: &Connection, sql: &str, thread_id: &str) -> rusqlite::Result<V
     Ok(out)
 }
 
+/// A thread's collections and the statements that read them whole, in the order the reference's
+/// `readCanonicalProjection` reads them.
+const COLLECTIONS: [(&str, &str); 15] = [
+    ("runs", "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal ASC"),
+    ("attempts", "SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id = ?1 ORDER BY run_id ASC, attempt_ordinal ASC"),
+    ("nodes", "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE thread_id = ?1 ORDER BY COALESCE(started_at, ''), node_id ASC"),
+    ("subagents", "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 ORDER BY COALESCE(started_at, ''), subagent_id ASC"),
+    ("providerSessions", "SELECT sessions.payload_json FROM orchestration_v2_projection_provider_sessions AS sessions
+        INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
+          ON bindings.provider_session_id = sessions.provider_session_id
+        WHERE bindings.thread_id = ?1
+        ORDER BY sessions.updated_at ASC, sessions.provider_session_id ASC"),
+    ("providerThreads", "SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?1 ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id ASC"),
+    ("providerTurns", "SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1 ORDER BY provider_thread_id ASC, ordinal ASC"),
+    ("runtimeRequests", "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ?1 ORDER BY created_at ASC, runtime_request_id ASC"),
+    ("messages", "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 ORDER BY created_at ASC, message_id ASC"),
+    ("plans", "SELECT payload_json FROM orchestration_v2_projection_plans WHERE thread_id = ?1 ORDER BY plan_id ASC"),
+    ("turnItems", "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 ORDER BY ordinal ASC, turn_item_id ASC"),
+    ("checkpointScopes", "SELECT payload_json FROM orchestration_v2_projection_checkpoint_scopes WHERE thread_id = ?1 ORDER BY ordinal_within_parent ASC, scope_id ASC"),
+    ("checkpoints", "SELECT payload_json FROM orchestration_v2_projection_checkpoints WHERE thread_id = ?1 ORDER BY scope_id ASC, ordinal_within_scope ASC"),
+    ("contextHandoffs", "SELECT payload_json FROM orchestration_v2_projection_context_handoffs WHERE thread_id = ?1 ORDER BY rowid ASC"),
+    ("contextTransfers", "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE source_thread_id = ?1 OR target_thread_id = ?1 ORDER BY rowid ASC"),
+];
+
 /// One thread's projection, `None` when the database has no row for it.
 /// The collections are the stored records (`payload_json`), complete.
 pub fn thread_projection(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<Value>> {
+    read_projection(conn, thread_id, None)
+}
+
+/// How a window read reads a collection instead of whole, `None` for whole.
+type Outline<'a> = &'a dyn Fn(&str) -> Option<rusqlite::Result<Vec<Value>>>;
+
+/// [`thread_projection`], with the collections `outlines` names read as it says instead of whole.
+fn read_projection(
+    conn: &Connection,
+    thread_id: &str,
+    outlines: Option<Outline<'_>>,
+) -> rusqlite::Result<Option<Value>> {
     let Some(thread) = conn
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1 LIMIT 1",
@@ -170,34 +207,144 @@ pub fn thread_projection(conn: &Connection, thread_id: &str) -> rusqlite::Result
     let thread: Value = serde_json::from_str(&thread).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })?;
-    let read = |sql: &str| payloads(conn, sql, thread_id);
     let mut projection = Map::new();
     projection.insert("thread".into(), thread.clone());
-    for (key, sql) in [
-        ("runs", "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal ASC"),
-        ("attempts", "SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id = ?1 ORDER BY run_id ASC, attempt_ordinal ASC"),
-        ("nodes", "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE thread_id = ?1 ORDER BY COALESCE(started_at, ''), node_id ASC"),
-        ("subagents", "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 ORDER BY COALESCE(started_at, ''), subagent_id ASC"),
-        ("providerSessions", "SELECT sessions.payload_json FROM orchestration_v2_projection_provider_sessions AS sessions
-            INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
-              ON bindings.provider_session_id = sessions.provider_session_id
-            WHERE bindings.thread_id = ?1
-            ORDER BY sessions.updated_at ASC, sessions.provider_session_id ASC"),
-        ("providerThreads", "SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?1 ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id ASC"),
-        ("providerTurns", "SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1 ORDER BY provider_thread_id ASC, ordinal ASC"),
-        ("runtimeRequests", "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ?1 ORDER BY created_at ASC, runtime_request_id ASC"),
-        ("messages", "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 ORDER BY created_at ASC, message_id ASC"),
-        ("plans", "SELECT payload_json FROM orchestration_v2_projection_plans WHERE thread_id = ?1 ORDER BY plan_id ASC"),
-        ("turnItems", "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 ORDER BY ordinal ASC, turn_item_id ASC"),
-        ("checkpointScopes", "SELECT payload_json FROM orchestration_v2_projection_checkpoint_scopes WHERE thread_id = ?1 ORDER BY ordinal_within_parent ASC, scope_id ASC"),
-        ("checkpoints", "SELECT payload_json FROM orchestration_v2_projection_checkpoints WHERE thread_id = ?1 ORDER BY scope_id ASC, ordinal_within_scope ASC"),
-        ("contextHandoffs", "SELECT payload_json FROM orchestration_v2_projection_context_handoffs WHERE thread_id = ?1 ORDER BY rowid ASC"),
-        ("contextTransfers", "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE source_thread_id = ?1 OR target_thread_id = ?1 ORDER BY rowid ASC"),
-    ] {
-        projection.insert(key.into(), Value::Array(read(sql)?));
+    for (key, sql) in COLLECTIONS {
+        let records = match outlines.and_then(|outline| outline(key)) {
+            Some(records) => records?,
+            None => payloads(conn, sql, thread_id)?,
+        };
+        projection.insert(key.into(), Value::Array(records));
     }
     projection.insert("updatedAt".into(), thread["updatedAt"].clone());
     Ok(Some(Value::Object(projection)))
+}
+
+/// The turn item fields a window is chosen by: its columns, and from its record only what the
+/// columns lack, read only for the types that have it (a tool's record can be megabytes).
+const TURN_ITEM_OUTLINES: &str = "SELECT turn_item_id, ordinal, type, run_id, node_id, status,
+        CASE WHEN type IN ('user_message', 'notification')
+          THEN json_extract(payload_json, '$.inputIntent') END,
+        CASE WHEN type IN ('user_message', 'notification')
+          THEN json_extract(payload_json, '$.createdBy') END,
+        CASE WHEN type IN ('approval_request', 'user_input_request')
+          THEN json_extract(payload_json, '$.requestId') END,
+        CASE WHEN type IN ('user_message', 'assistant_message')
+          THEN json_extract(payload_json, '$.messageId') END
+    FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1
+    ORDER BY ordinal ASC, turn_item_id ASC";
+const TURN_ITEM_FIELDS: [&str; 10] = [
+    "id",
+    "ordinal",
+    "type",
+    "runId",
+    "nodeId",
+    "status",
+    "inputIntent",
+    "createdBy",
+    "requestId",
+    "messageId",
+];
+/// The node fields a window is chosen by, in the order the whole read gives nodes.
+const NODE_OUTLINES: &str = "SELECT node_id, parent_node_id, status
+    FROM orchestration_v2_projection_nodes WHERE thread_id = ?1
+    ORDER BY COALESCE(started_at, ''), node_id ASC";
+const NODE_FIELDS: [&str; 3] = ["id", "parentNodeId", "status"];
+
+/// Rows of `sql` as records of `fields`, a field left out where its column is null.
+fn outlines(
+    conn: &Connection,
+    sql: &str,
+    thread_id: &str,
+    fields: &[&str],
+) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = conn.prepare_cached(sql)?;
+    let mut rows = statement.query([thread_id])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut record = Map::new();
+        for (index, field) in fields.iter().enumerate() {
+            let value = match row.get::<_, rusqlite::types::Value>(index)? {
+                rusqlite::types::Value::Integer(n) => json!(n),
+                rusqlite::types::Value::Real(n) => json!(n),
+                rusqlite::types::Value::Text(text) => json!(text),
+                rusqlite::types::Value::Null | rusqlite::types::Value::Blob(_) => continue,
+            };
+            record.insert((*field).to_owned(), value);
+        }
+        out.push(Value::Object(record));
+    }
+    Ok(out)
+}
+
+/// The records of `table` whose `id_column` is one of `ids`, by id.
+fn records_by_id(
+    conn: &Connection,
+    table: &str,
+    id_column: &str,
+    ids: &std::collections::HashSet<String>,
+) -> rusqlite::Result<std::collections::HashMap<String, Value>> {
+    let sql = format!(
+        "SELECT {id_column}, payload_json FROM {table} WHERE {id_column} IN (SELECT value FROM json_each(?1))"
+    );
+    let mut statement = conn.prepare_cached(&sql)?;
+    let ids = Value::from(ids.iter().map(String::as_str).collect::<Vec<_>>()).to_string();
+    let mut rows = statement.query([ids])?;
+    let mut out = std::collections::HashMap::new();
+    while let Some(row) = rows.next()? {
+        out.insert(row.get::<_, String>(0)?, decode(&row.get::<_, String>(1)?)?);
+    }
+    Ok(out)
+}
+
+/// One thread's projection for a window of it (`getThreadSnapshotWindow`), `None` when the
+/// database has no row for it. Every collection is read whole but the two that grow with the
+/// thread's work: its turn items and nodes are read as outlines, the fields a window is chosen by,
+/// and `pick` chooses the window from that projection. The records it keeps are then read whole
+/// and take their outlines' places, so a window chosen from the result is the one `pick` chose,
+/// and its records are what [`thread_projection`] reads. Records outside it stay outlines.
+pub(crate) fn thread_window(
+    conn: &Connection,
+    thread_id: &str,
+    pick: &dyn Fn(&Value) -> crate::stored_projection::WindowIds,
+) -> rusqlite::Result<Option<Value>> {
+    let outline = |key: &str| match key {
+        "turnItems" => Some(outlines(
+            conn,
+            TURN_ITEM_OUTLINES,
+            thread_id,
+            &TURN_ITEM_FIELDS,
+        )),
+        "nodes" => Some(outlines(conn, NODE_OUTLINES, thread_id, &NODE_FIELDS)),
+        _ => None,
+    };
+    let Some(mut projection) = read_projection(conn, thread_id, Some(&outline))? else {
+        return Ok(None);
+    };
+    let (items, nodes) = pick(&projection);
+    for (key, table, column, ids) in [
+        (
+            "turnItems",
+            "orchestration_v2_projection_turn_items",
+            "turn_item_id",
+            items,
+        ),
+        (
+            "nodes",
+            "orchestration_v2_projection_nodes",
+            "node_id",
+            nodes,
+        ),
+    ] {
+        let mut records = records_by_id(conn, table, column, &ids)?;
+        for record in projection[key].as_array_mut().into_iter().flatten() {
+            let id = record["id"].as_str().unwrap_or_default();
+            if let Some(whole) = records.remove(id) {
+                *record = whole;
+            }
+        }
+    }
+    Ok(Some(projection))
 }
 
 /// The turn items a shell row looks at (`projection_shell::shell` and its

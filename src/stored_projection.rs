@@ -34,6 +34,12 @@ pub(crate) fn blocking<T>(read: impl FnOnce() -> T) -> T {
     }
 }
 
+/// What a window keeps of a thread: the ids of its turn items and of its nodes.
+pub(crate) type WindowIds = (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+);
+
 /// Reads one thread's records from the database.
 pub(crate) trait Hydrate: Send + Sync {
     /// The whole projection (`statev2::read::thread_projection`).
@@ -41,6 +47,16 @@ pub(crate) trait Hydrate: Send + Sync {
     /// The whole projection and the slim records, read as of one commit, so
     /// a thread can go back to its slim records (`statev2::read::slim_projections`).
     fn read_both(&self, thread_id: &str) -> anyhow::Result<Option<(Value, Slim)>>;
+    /// The projection for a window of the thread (`statev2::read::thread_window`): the records
+    /// `pick` keeps whole, the other turn items and nodes as outlines.
+    fn read_window(
+        &self,
+        thread_id: &str,
+        pick: &dyn Fn(&Value) -> WindowIds,
+    ) -> anyhow::Result<Option<Value>> {
+        let _ = pick;
+        self.read(thread_id)
+    }
 }
 
 /// Milliseconds since this process started, for last use.
@@ -285,6 +301,30 @@ impl Stored {
                 lazy.thread_id
             )
         })
+    }
+
+    /// [`Stored::read_detached`] for a window of the thread (`Hydrate::read_window`): only
+    /// the turn items and nodes `pick` keeps are whole, so this answers only what is built from
+    /// that window.
+    pub(crate) fn read_detached_window(
+        &self,
+        pick: &dyn Fn(&Value) -> WindowIds,
+    ) -> anyhow::Result<Option<Value>> {
+        let Repr::Lazy(lazy) = &self.0 else {
+            return Ok(None);
+        };
+        if lazy.whole.get().is_some() {
+            return Ok(None);
+        }
+        lazy.source
+            .read_window(&lazy.thread_id, pick)?
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the shared orchestration database has no row for thread {}",
+                    lazy.thread_id
+                )
+            })
     }
 
     /// For a dry run: this projection after a commit planned from partial

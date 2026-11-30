@@ -2653,7 +2653,8 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     let mut detached = None;
     if method == "orchestration.getThreadProjection" {
         if let Some(thread_id) = params["threadId"].as_str() {
-            detached = state.detached_projection(thread_id).await;
+            let window = Some(crate::thread_history::Window::Read);
+            detached = state.detached_projection(thread_id, window).await;
         }
     }
     if method == "orchestration.getTurnDiff" {
