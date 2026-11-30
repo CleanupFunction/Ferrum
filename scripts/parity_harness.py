@@ -366,8 +366,11 @@ def managed_server(stack, prefix, root, secret, signing_key, env=None, stderr_pa
     # The port is free when picked, but a slow-starting server leaves a window in which another
     # process (another suite on the same machine, or a server a suite started) can take it and
     # answer: then the bootstrap is refused, or our server exits for want of the port. Each such
-    # attempt is stopped and the server relaunched on a fresh port.
-    for attempt in range(3):
+    # attempt is stopped and the server relaunched on a fresh port. A server that does not get
+    # ready in time (a loaded runner) is relaunched once too, with a log line.
+    lost_ports = 0
+    slow_relaunched = False
+    while True:
         port = free_port()
         url = f"http://127.0.0.1:{port}"
         envelope = dict(mode="desktop", noBrowser=True, host="127.0.0.1", port=port, t3Home=str(root),
@@ -390,10 +393,16 @@ def managed_server(stack, prefix, root, secret, signing_key, env=None, stderr_pa
             cookie = session_cookie(url, secret)
         except RuntimeError as error:
             attempt_stack.close()
-            lost_port = "browser bootstrap failed" in str(error) or "exited before readiness" in str(error)
-            if attempt == 2 or not lost_port:
+            if "browser bootstrap failed" in str(error) or "exited before readiness" in str(error):
+                lost_ports += 1
+                if lost_ports == 3:
+                    raise
+                print(f"relaunching a server on a new port after: {error}", file=sys.stderr)
+            elif "did not answer protocol negotiation" in str(error) and not slow_relaunched:
+                slow_relaunched = True
+                print(f"relaunching a server once after a slow start: {error}", file=sys.stderr)
+            else:
                 raise
-            print(f"relaunching a server on a new port after: {error}", file=sys.stderr)
             continue
         stack.enter_context(attempt_stack)
         return url, cookie
