@@ -273,6 +273,9 @@
      }
     },
     {
+     "sleep": 0.3
+    },
+    {
      "mcp": {
       "tool": "create_threads",
       "arguments": {

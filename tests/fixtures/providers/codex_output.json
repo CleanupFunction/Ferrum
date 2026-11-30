@@ -115,6 +115,9 @@
    }
   },
   {
+   "sleep": 0.3
+  },
+  {
    "mcp": {
     "tool": "t3_submit_output",
     "arguments": {

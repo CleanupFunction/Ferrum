@@ -29,6 +29,9 @@
      }
     },
     {
+     "sleep": 0.3
+    },
+    {
      "mcp": {
       "method": "tools/list"
      }

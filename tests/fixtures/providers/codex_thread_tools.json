@@ -115,6 +115,9 @@
    }
   },
   {
+   "sleep": 0.3
+  },
+  {
    "mcp": {
     "tool": "orchestrator_capabilities",
     "arguments": {},
