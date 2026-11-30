@@ -417,10 +417,11 @@ impl ControlState {
     /// under the store lock it answers from, since a commit in between may
     /// have written rows the read saw before the store applied it.
     ///
-    /// With `window`, only that window's turn items and nodes are read whole
-    /// (`statev2::read::thread_window`), as the reference's
-    /// `getThreadSnapshotWindow` reads them: the projection then answers only
-    /// that window (`thread_history::bounded_snapshot` or `bounded_read`).
+    /// With `window`, the database chooses that window and only its records
+    /// are read (`statev2::read::thread_window`), as the reference's
+    /// `getThreadSnapshotWindow` reads them: the projection then holds only
+    /// that window (`thread_history::bounded_snapshot_of_window` or
+    /// `bounded_read_of_window` answer from it).
     pub(crate) async fn detached_projection(
         &self,
         thread_id: &str,
@@ -437,22 +438,21 @@ impl ControlState {
         let id = thread_id.to_owned();
         let read = tokio::task::spawn_blocking(move || {
             let phase = crate::commit_timing::phase("detached: database read");
-            let records = match window {
+            let projection = match window {
                 Some(window) => {
-                    let pick = |records: &Value| {
-                        let projection =
-                            crate::thread_projection::wire_projection_of(&id, records.clone());
-                        crate::thread_history::window_ids(&projection, window)
-                    };
-                    stored.read_detached_window(&pick)
+                    let records = stored.read_detached_window(window).ok().flatten()?;
+                    drop(phase);
+                    let _phase = crate::commit_timing::phase("detached: wire projection");
+                    crate::thread_projection::wire_window_of(&id, records)
                 }
-                None => stored.read_detached(),
-            }
-            .ok()
-            .flatten()?;
-            drop(phase);
-            let _phase = crate::commit_timing::phase("detached: wire projection");
-            Some(crate::thread_projection::wire_projection_of(&id, records))
+                None => {
+                    let records = stored.read_detached().ok().flatten()?;
+                    drop(phase);
+                    let _phase = crate::commit_timing::phase("detached: wire projection");
+                    crate::thread_projection::wire_projection_of(&id, records)
+                }
+            };
+            Some(projection)
         })
         .await
         .ok()
