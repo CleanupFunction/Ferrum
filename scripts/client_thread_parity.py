@@ -703,6 +703,11 @@ PROVIDER_SCENARIOS = [
     {"name": "opencode restart idle", "instance": "opencode", "enable": "opencode",
      "model": "anthropic/claude-opus-5-5", "scenario": "opencode_restart.json",
      "restart": {"after": "settled", "followUp": "Now append a line"}},
+    # The resumed session lives in another directory than the server's (a thread handed to a
+    # worktree): the reference moves it there (`move-session`) before the follow-up turn.
+    {"name": "opencode restart moved", "instance": "opencode", "enable": "opencode",
+     "model": "anthropic/claude-opus-5-5", "scenario": "opencode_resume_move.json",
+     "restart": {"after": "settled", "followUp": "Now append a line"}},
     # After a server restart a new turn's process loads the thread's session (no session/new), with
     # the plain item ids of a session that server did not create.
     {"name": "grok restart idle", "instance": "grok", "enable": "grok", "model": "grok-build",
