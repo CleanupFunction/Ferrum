@@ -239,13 +239,13 @@ fn prepare_slim<'c>(conn: &'c Connection, sql: &str) -> rusqlite::Result<rusqlit
 /// A row's columns, and its last column decoded when that is a `payload_json`.
 type SlimRow = (Vec<rusqlite::types::Value>, Value);
 
-fn slim_rows(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<SlimRow>> {
+fn slim_rows(conn: &Connection, sql: &str, ids: &str) -> rusqlite::Result<Vec<SlimRow>> {
     let mut statement = prepare_slim(conn, sql)?;
     let count = statement.column_count();
     let payload = count > 0 && statement.column_name(count - 1)? == "payload_json";
     let columns = if payload { count - 1 } else { count };
     let mut out = Vec::new();
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query([ids])?;
     while let Some(row) = rows.next()? {
         let values = (0..columns)
             .map(|index| row.get::<_, rusqlite::types::Value>(index))
@@ -314,29 +314,31 @@ pub(crate) fn slim_projections(
     if ids.is_empty() {
         return Ok(out);
     }
-    // Each table whole, ordered by thread and then as `thread_projection`
-    // orders one thread's rows.
+    // Each table's rows of these threads (`?1`, a JSON array of their ids),
+    // ordered by thread and then as `thread_projection` orders one thread's
+    // rows.
     let tables: Vec<(&str, String)> = vec![
-        ("thread", "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL".into()),
-        ("runs", "SELECT thread_id, payload_json FROM orchestration_v2_projection_runs ORDER BY thread_id, ordinal ASC".into()),
-        ("attempts", "SELECT thread_id, payload_json FROM orchestration_v2_projection_run_attempts ORDER BY thread_id, run_id ASC, attempt_ordinal ASC".into()),
+        ("thread", "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND thread_id IN (SELECT value FROM json_each(?1))".into()),
+        ("runs", "SELECT thread_id, payload_json FROM orchestration_v2_projection_runs WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, ordinal ASC".into()),
+        ("attempts", "SELECT thread_id, payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, run_id ASC, attempt_ordinal ASC".into()),
         ("providerSessions", "SELECT bindings.thread_id, sessions.payload_json FROM orchestration_v2_projection_provider_sessions AS sessions
             INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
               ON bindings.provider_session_id = sessions.provider_session_id
+            WHERE bindings.thread_id IN (SELECT value FROM json_each(?1))
             ORDER BY bindings.thread_id, sessions.updated_at ASC, sessions.provider_session_id ASC".into()),
-        ("providerThreads", "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads ORDER BY thread_id, COALESCE(first_run_ordinal, 0), provider_thread_id ASC".into()),
-        ("providerTurns", "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_turns ORDER BY thread_id, provider_thread_id ASC, ordinal ASC".into()),
-        ("runtimeRequests", "SELECT thread_id, payload_json FROM orchestration_v2_projection_runtime_requests ORDER BY thread_id, created_at ASC, runtime_request_id ASC".into()),
-        ("plans", "SELECT thread_id, payload_json FROM orchestration_v2_projection_plans ORDER BY thread_id, plan_id ASC".into()),
-        ("checkpointScopes", "SELECT thread_id, payload_json FROM orchestration_v2_projection_checkpoint_scopes ORDER BY thread_id, ordinal_within_parent ASC, scope_id ASC".into()),
-        ("checkpoints", "SELECT thread_id, payload_json FROM orchestration_v2_projection_checkpoints ORDER BY thread_id, scope_id ASC, ordinal_within_scope ASC".into()),
-        ("contextHandoffs", "SELECT thread_id, payload_json FROM orchestration_v2_projection_context_handoffs ORDER BY thread_id, rowid ASC".into()),
+        ("providerThreads", "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, COALESCE(first_run_ordinal, 0), provider_thread_id ASC".into()),
+        ("providerTurns", "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_turns WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, provider_thread_id ASC, ordinal ASC".into()),
+        ("runtimeRequests", "SELECT thread_id, payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, created_at ASC, runtime_request_id ASC".into()),
+        ("plans", "SELECT thread_id, payload_json FROM orchestration_v2_projection_plans WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, plan_id ASC".into()),
+        ("checkpointScopes", "SELECT thread_id, payload_json FROM orchestration_v2_projection_checkpoint_scopes WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, ordinal_within_parent ASC, scope_id ASC".into()),
+        ("checkpoints", "SELECT thread_id, payload_json FROM orchestration_v2_projection_checkpoints WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, scope_id ASC, ordinal_within_scope ASC".into()),
+        ("contextHandoffs", "SELECT thread_id, payload_json FROM orchestration_v2_projection_context_handoffs WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY thread_id, rowid ASC".into()),
         // Users' messages, by the role column through the reference's
         // partial index on it, without reading the other messages.
         ("userMessages", "SELECT thread_id, created_at, message_id, payload_json
             FROM orchestration_v2_projection_messages
               INDEXED BY orchestration_v2_projection_messages_latest_user_idx
-            WHERE role = 'user'".into()),
+            WHERE role = 'user' AND thread_id IN (SELECT value FROM json_each(?1))".into()),
         // The turn items the shell looks at, through the indexes on
         // `(thread_id, type, status)` and on queued input.
         ("shellItems", format!(
@@ -347,23 +349,25 @@ pub(crate) fn slim_projections(
              CROSS JOIN orchestration_v2_projection_turn_items AS i
                ON i.thread_id = t.thread_id AND i.type = k.type
               AND (k.status IS NULL OR i.status = k.status)
-             WHERE t.deleted_at IS NULL"
+             WHERE t.deleted_at IS NULL AND t.thread_id IN (SELECT value FROM json_each(?1))"
         )),
         ("queuedItems", "SELECT thread_id, ordinal, turn_item_id, run_id, payload_json
             FROM orchestration_v2_projection_turn_items
             WHERE type = 'user_message' AND json_valid(payload_json)
-              AND json_extract(payload_json, '$.inputIntent') = 'queued_turn'".into()),
+              AND json_extract(payload_json, '$.inputIntent') = 'queued_turn' AND thread_id IN (SELECT value FROM json_each(?1))".into()),
         // How many turn items each run holds: the reference's own count,
         // which its triggers keep with every turn item written or deleted
         // (`run_key` is '' for items of no run).
-        ("counts", "SELECT thread_id, run_key, item_count FROM orchestration_v2_projection_turn_item_counts".into()),
+        ("counts", "SELECT thread_id, run_key, item_count FROM orchestration_v2_projection_turn_item_counts WHERE thread_id IN (SELECT value FROM json_each(?1))".into()),
     ];
+    let ids_json = serde_json::to_string(&ids.iter().collect::<Vec<_>>()).expect("thread ids");
     let keys: Vec<&str> = tables.iter().map(|(key, _)| *key).collect();
     let jobs = tables
         .iter()
         .map(|(_, sql)| {
             let sql = sql.as_str();
-            Box::new(move |conn: &Connection| slim_rows(conn, sql)) as Job<'_, Vec<SlimRow>>
+            let ids = ids_json.as_str();
+            Box::new(move |conn: &Connection| slim_rows(conn, sql, ids)) as Job<'_, Vec<SlimRow>>
         })
         .collect();
     let mut results: HashMap<&str, Vec<SlimRow>> =

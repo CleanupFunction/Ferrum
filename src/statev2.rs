@@ -343,6 +343,10 @@ fn project_from_row(id: &str, row: &serde_json::Value) -> crate::Project {
 /// reference changed it while it owned the home), is taken from the
 /// database; a thread the database deleted is deleted. Everything else keeps
 /// the log's richer state.
+/// How many threads start-up reads the slim records of at once (`load_into`):
+/// few in tests, so their seeded databases span several reads.
+const SLIM_CHUNK: usize = if cfg!(test) { 5 } else { 2048 };
+
 pub fn load_into(conn: &Connection, store: &mut crate::Store) -> rusqlite::Result<Loaded> {
     let mut loaded = Loaded::default();
     for row in read::projects(conn)? {
@@ -391,20 +395,25 @@ pub fn load_into(conn: &Connection, store: &mut crate::Store) -> rusqlite::Resul
         return Ok(loaded);
     }
     // Only each thread's slim records now; its whole projection is read
-    // through `reader` when first needed (`stored_projection`).
-    let mut slim = read::slim_projections(conn, &wanted.iter().cloned().collect())?;
+    // through `reader` when first needed (`stored_projection`). A couple of
+    // thousand threads at a time: the parsed rows of every thread at once took
+    // about 650 MiB on a 7,000-thread database, which each thread then keeps
+    // only a small part of.
     let reader: Arc<dyn crate::stored_projection::Hydrate> = Arc::new(Reader::beside(conn)?);
     store.stored_source = Some(reader.clone());
-    for id in wanted {
-        let Some(slim) = slim.remove(&id) else {
-            continue;
-        };
-        let root = slim.projection["thread"]["projectId"]
-            .as_str()
-            .and_then(|project| store.projects.get(project))
-            .map(|project| project.path.clone());
-        let thread = crate::Thread::from_slim(slim, root.as_deref(), reader.clone());
-        store.threads.insert(id, thread);
+    for chunk in wanted.chunks(SLIM_CHUNK) {
+        let mut slim = read::slim_projections(conn, &chunk.iter().cloned().collect())?;
+        for id in chunk {
+            let Some(slim) = slim.remove(id) else {
+                continue;
+            };
+            let root = slim.projection["thread"]["projectId"]
+                .as_str()
+                .and_then(|project| store.projects.get(project))
+                .map(|project| project.path.clone());
+            let thread = crate::Thread::from_slim(slim, root.as_deref(), reader.clone());
+            store.threads.insert(id.clone(), thread);
+        }
     }
     Ok(loaded)
 }
