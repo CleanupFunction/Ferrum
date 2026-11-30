@@ -145,6 +145,9 @@
      }
     },
     {
+     "sleep": 0.3
+    },
+    {
      "mcp": {
       "tool": "delegate_task",
       "as": "task",

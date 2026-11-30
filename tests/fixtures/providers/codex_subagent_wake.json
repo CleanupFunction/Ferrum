@@ -566,6 +566,9 @@
    }
   },
   {
+   "sleep": 0.3
+  },
+  {
    "mcp": {
     "tool": "t3_thread_read",
     "as": "wake",

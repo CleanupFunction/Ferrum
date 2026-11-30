@@ -778,6 +778,9 @@
          }
         },
         {
+         "sleep": 0.3
+        },
+        {
          "mcp": {
           "tool": "task_status",
           "arguments": {
@@ -1027,6 +1030,9 @@
            "TodoWrite"
           ]
          }
+        },
+        {
+         "sleep": 0.3
         },
         {
          "mcp": {
@@ -1295,6 +1301,9 @@
                "TodoWrite"
               ]
              }
+            },
+            {
+             "sleep": 0.3
             },
             {
              "mcp": {
