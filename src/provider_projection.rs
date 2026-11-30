@@ -2617,6 +2617,7 @@ mod tests {
             unread: false,
             tags: vec![],
             checkpoints: vec![],
+            repository_checkpoints: vec![],
             link_requests: Vec::new(),
             context_handoffs: Vec::new(),
             context_transfers: Vec::new(),

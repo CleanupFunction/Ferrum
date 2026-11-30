@@ -103,6 +103,64 @@ async fn submodule_paths(root: &Path) -> BTreeSet<PathBuf> {
         .collect()
 }
 
+/// The `.gitmodules` paths of the repository at `root`, relative and `/`-joined.
+pub(crate) async fn submodule_relative_paths(root: &Path) -> BTreeSet<String> {
+    submodule_paths(root)
+        .await
+        .into_iter()
+        .filter_map(|path| {
+            path.strip_prefix(root).ok().map(|relative| {
+                relative
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+        })
+        .collect()
+}
+
+/// `WorkspaceFolders.forThread`'s Git folders: a task folder's worktrees when `worktree_path`
+/// lies in one, none for another worktree, and for a thread in its project folder the Git
+/// folders the project holds and tracks. Submodules are not included.
+pub(crate) async fn thread_repositories(
+    data_dir: &Path,
+    project_root: &str,
+    tracked: &[Value],
+    worktree_path: Option<&str>,
+) -> Vec<crate::workspace::CheckpointRepository> {
+    if let Some(worktree_path) = worktree_path {
+        let Some(folder) = find_containing(data_dir, worktree_path) else {
+            return Vec::new();
+        };
+        return folder
+            .repositories
+            .into_iter()
+            .map(|repository| crate::workspace::CheckpointRepository {
+                cwd: repository.worktree_path,
+                label: repository.name,
+                repository_path: repository.repository_path,
+            })
+            .collect();
+    }
+    if project_root.is_empty() {
+        return Vec::new();
+    }
+    list(Path::new(project_root), tracked)
+        .await
+        .into_iter()
+        .filter(|folder| folder["state"] == "git")
+        .filter_map(|folder| {
+            let path = folder["path"].as_str()?.to_owned();
+            Some(crate::workspace::CheckpointRepository {
+                cwd: path.clone(),
+                label: folder["name"].as_str().unwrap_or_default().to_owned(),
+                repository_path: path,
+            })
+        })
+        .collect()
+}
+
 /// `t3.json`'s `ignoreRepositories`, as paths under the project folder.
 fn ignored(root: &Path) -> Vec<PathBuf> {
     let Ok(text) = std::fs::read_to_string(root.join("t3.json")) else {
@@ -1269,5 +1327,30 @@ mod tests {
             format!("{name}-2")
         );
         std::fs::remove_dir_all(&parent).ok();
+    }
+}
+
+#[cfg(test)]
+mod thread_repository_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_project_folders_clone_is_a_thread_repository() {
+        let root = std::env::temp_dir().join(format!("t3-repos-{}", crate::platform::uuid_v4()));
+        let project = root.join("app");
+        for repo in [project.clone(), project.join("vendor/lib")] {
+            std::fs::create_dir_all(&repo).unwrap();
+            let status = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let found = thread_repositories(&root, &project.display().to_string(), &[], None).await;
+        eprintln!("{found:?}");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "lib");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

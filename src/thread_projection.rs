@@ -279,6 +279,23 @@ pub(crate) fn checkpoint_scope_id(thread_id: &str) -> String {
     )
 }
 
+/// The id of the checkpoint scope of a repository the thread works in (`repository:<path>`).
+pub(crate) fn repository_scope_id(thread_id: &str, repository_path: &str) -> String {
+    format!(
+        "checkpoint-scope:thread:{}:name:{}",
+        uri_component(thread_id),
+        uri_component(&format!("repository:{repository_path}"))
+    )
+}
+
+/// The id of a scope's checkpoint at `ordinal`.
+pub(crate) fn scope_checkpoint_id(scope_id: &str, ordinal: u64) -> String {
+    format!(
+        "checkpoint:scope:{}:name:{ordinal}",
+        uri_component(scope_id)
+    )
+}
+
 /// The id of a thread's checkpoint after `turn_count` turns.
 pub(crate) fn checkpoint_id(thread_id: &str, turn_count: u64) -> String {
     format!(
@@ -1225,6 +1242,12 @@ impl Thread {
             "files":[],
             "capturedAt":iso(checkpoint.captured_at)
         })).collect::<Vec<_>>();
+        let (checkpoint_scopes, checkpoints) = self.with_repository_checkpoints(
+            checkpoint_scopes,
+            checkpoints,
+            &|ordinal| run_ids(ordinal).map(|(id, _)| id),
+            &node_of,
+        );
         let mut provider = self.provider_records();
         // A provider turn that captured a checkpoint ends with its item.
         for checkpoint in self.checkpoints.iter().filter(|c| c.turn_count > 0) {
@@ -1770,6 +1793,72 @@ pub(crate) fn iso_millis(value: &Value) -> u64 {
 }
 
 impl Thread {
+    /// The root scope and its checkpoints, then each nested repository's scope (after the root,
+    /// by id) and checkpoints, with every checkpoint ordered by scope id and ordinal as the
+    /// reference lists them (`repository%3A...` before `root`).
+    fn with_repository_checkpoints(
+        &self,
+        mut scopes: Vec<Value>,
+        mut checkpoints: Vec<Value>,
+        run_id: &dyn Fn(u64) -> Option<String>,
+        node_of: &dyn Fn(u64) -> String,
+    ) -> (Vec<Value>, Vec<Value>) {
+        let Some(root) = scopes.first().cloned() else {
+            return (scopes, checkpoints);
+        };
+        if self.repository_checkpoints.is_empty() {
+            return (scopes, checkpoints);
+        }
+        let mut repositories: Vec<Value> = Vec::new();
+        for checkpoint in &self.repository_checkpoints {
+            let id = repository_scope_id(&self.id, &checkpoint.repository_path);
+            let scope = json!({
+                "id": id,
+                "threadId": self.id,
+                "runId": root["runId"],
+                "nodeId": root["nodeId"],
+                "parentScopeId": root["id"],
+                "providerThreadId": root["providerThreadId"],
+                "kind": "manual",
+                "ordinalWithinParent": 1,
+                "advancesAppRunCount": false,
+                "cwd": checkpoint.cwd,
+                "label": checkpoint.label,
+                "repositoryPath": checkpoint.repository_path,
+                "createdAt": root["createdAt"],
+            });
+            match repositories.iter_mut().find(|known| known["id"] == id) {
+                // A later record's folder and name are the scope's.
+                Some(known) => {
+                    known["cwd"] = json!(checkpoint.cwd);
+                    known["label"] = json!(checkpoint.label);
+                }
+                None => repositories.push(scope),
+            }
+            checkpoints.push(json!({
+                "id": scope_checkpoint_id(&id, checkpoint.ordinal),
+                "threadId": self.id,
+                "scopeId": id,
+                "runId": if checkpoint.baseline { None } else { run_id(checkpoint.run_ordinal) },
+                "nodeId": node_of(checkpoint.run_ordinal),
+                "parentCheckpointId": checkpoint.ordinal.checked_sub(1)
+                    .map(|previous| scope_checkpoint_id(&id, previous)),
+                "ordinalWithinScope": checkpoint.ordinal,
+                "appRunOrdinal": null,
+                "ref": checkpoint.tree,
+                "status": "ready",
+                "files": checkpoint.files,
+                "capturedAt": iso(checkpoint.captured_at),
+            }));
+        }
+        repositories.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        scopes.extend(repositories);
+        checkpoints.sort_by(|a, b| {
+            (a["scopeId"].as_str(), a["ordinalWithinScope"].as_u64())
+                .cmp(&(b["scopeId"].as_str(), b["ordinalWithinScope"].as_u64()))
+        });
+        (scopes, checkpoints)
+    }
     /// A thread read from `statev2.sqlite` (`projection` as
     /// `statev2::read::thread_projection` returns it). Its snapshots serve the
     /// stored records; the typed fields hold what listing and commands read.
@@ -1871,6 +1960,7 @@ impl Thread {
                 .filter_map(|tag| tag.as_str().map(str::to_owned))
                 .collect(),
             checkpoints,
+            repository_checkpoints: stored_repository_checkpoints(projection),
             link_requests: Vec::new(),
             context_handoffs,
             context_transfers: Vec::new(),
@@ -1948,10 +2038,17 @@ fn stored_checkpoints(projection: &Value) -> Vec<crate::CheckpointRecord> {
         .as_array()
         .cloned()
         .unwrap_or_default();
+    let root = |checkpoint: &&Value| {
+        scopes
+            .iter()
+            .find(|scope| scope["id"] == checkpoint["scopeId"])
+            .is_none_or(|scope| !scope["repositoryPath"].is_string())
+    };
     projection["checkpoints"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(root)
         .map(|checkpoint| crate::CheckpointRecord {
             turn_count: checkpoint["appRunOrdinal"].as_u64().unwrap_or(0),
             tree: checkpoint["ref"].as_str().unwrap_or_default().to_owned(),
@@ -1963,6 +2060,49 @@ fn stored_checkpoints(projection: &Value) -> Vec<crate::CheckpointRecord> {
                 .to_owned(),
             captured_at: iso_millis(&checkpoint["capturedAt"]),
             ready: checkpoint["status"] == "ready",
+        })
+        .collect()
+}
+
+/// The run ordinal an id names (`...ordinal:<n>`, or encoded inside a node id).
+fn named_ordinal(id: &str) -> Option<u64> {
+    let at = id
+        .rfind("ordinal%3A")
+        .map(|at| at + "ordinal%3A".len())
+        .or_else(|| id.rfind("ordinal:").map(|at| at + "ordinal:".len()))?;
+    let digits: String = id[at..].chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// The nested repositories' checkpoints of a thread read from the shared database.
+fn stored_repository_checkpoints(projection: &Value) -> Vec<crate::RepositoryCheckpoint> {
+    let scopes = projection["checkpointScopes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    projection["checkpoints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|checkpoint| {
+            let scope = scopes
+                .iter()
+                .find(|scope| scope["id"] == checkpoint["scopeId"])?;
+            let repository_path = scope["repositoryPath"].as_str()?;
+            let run = checkpoint["runId"]
+                .as_str()
+                .or(checkpoint["nodeId"].as_str());
+            Some(crate::RepositoryCheckpoint {
+                repository_path: repository_path.to_owned(),
+                cwd: scope["cwd"].as_str().unwrap_or(repository_path).to_owned(),
+                label: scope["label"].as_str().unwrap_or_default().to_owned(),
+                ordinal: checkpoint["ordinalWithinScope"].as_u64().unwrap_or(0),
+                run_ordinal: run.and_then(named_ordinal).unwrap_or(0),
+                baseline: checkpoint["runId"].is_null(),
+                tree: checkpoint["ref"].as_str().unwrap_or_default().to_owned(),
+                files: checkpoint["files"].as_array().cloned().unwrap_or_default(),
+                captured_at: iso_millis(&checkpoint["capturedAt"]),
+            })
         })
         .collect()
 }

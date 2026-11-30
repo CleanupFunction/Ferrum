@@ -846,7 +846,18 @@ async fn start_run<H: CommandHost>(
         .id;
     if !deferred {
         if let Some(baseline_cwd) = baseline {
-            if let Some(tree) = state.workspace().capture_git_tree(&baseline_cwd).await {
+            // Without the repositories the thread checkpoints in their own scopes.
+            let nested: Vec<String> =
+                crate::turn::checkpoint_repositories(&state, state.workspace(), thread_id)
+                    .await
+                    .into_iter()
+                    .map(|repository| repository.cwd)
+                    .collect();
+            if let Some(tree) = state
+                .workspace()
+                .capture_git_tree_excluding(&baseline_cwd, &nested)
+                .await
+            {
                 let _ = state
                     .commit(Event::CheckpointCaptured {
                         thread_id: thread_id.to_owned(),
@@ -1186,6 +1197,7 @@ async fn apply_command<H: CommandHost>(
                 unread: false,
                 tags: vec![],
                 checkpoints: vec![],
+                repository_checkpoints: vec![],
                 link_requests: Vec::new(),
                 context_handoffs: Vec::new(),
                 context_transfers: Vec::new(),
@@ -2785,6 +2797,7 @@ async fn apply_command<H: CommandHost>(
                 unread: false,
                 tags: source.tags,
                 checkpoints: vec![],
+                repository_checkpoints: vec![],
                 link_requests: Vec::new(),
                 context_handoffs: Vec::new(),
                 context_transfers: vec![transfer],

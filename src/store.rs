@@ -246,6 +246,30 @@ pub struct CheckpointRecord {
     #[serde(default)]
     pub ready: bool,
 }
+/// A checkpoint of one of the repositories a thread works in besides its own folder (the
+/// reference's `manual` checkpoint scope with a `repositoryPath`), recorded only for runs that
+/// changed it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RepositoryCheckpoint {
+    /// The repository the scope stands for (`repositoryPath`).
+    pub repository_path: String,
+    /// Where it was captured (the scope's `cwd`).
+    pub cwd: String,
+    pub label: String,
+    /// `ordinalWithinScope`.
+    pub ordinal: u64,
+    /// The ordinal of the run that recorded it.
+    pub run_ordinal: u64,
+    /// The state the run started from (no run of its own).
+    #[serde(default)]
+    pub baseline: bool,
+    pub tree: String,
+    #[serde(default)]
+    pub files: Vec<serde_json::Value>,
+    #[serde(deserialize_with = "millis")]
+    pub captured_at: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     #[serde(default)]
@@ -268,6 +292,9 @@ pub struct Thread {
     pub tags: Vec<String>,
     #[serde(default)]
     pub checkpoints: Vec<CheckpointRecord>,
+    /// The nested repositories' checkpoints, in the order recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repository_checkpoints: Vec<RepositoryCheckpoint>,
     /// The cards in which the thread's agent asked the user to link another
     /// machine or for a secret (`link_request` and `secret_request` turn
     /// items), as last recorded, in the order they were first asked. Each
@@ -406,6 +433,11 @@ pub enum Event {
         thread_id: String,
         checkpoint: CheckpointRecord,
     },
+    /// A nested repository's checkpoint (see [`RepositoryCheckpoint`]).
+    RepositoryCheckpointCaptured {
+        thread_id: String,
+        checkpoint: RepositoryCheckpoint,
+    },
     CommandDispatched {
         command_id: String,
         command_type: String,
@@ -493,6 +525,7 @@ impl Event {
             | Event::RunFinished { thread_id, .. }
             | Event::RunRestarted { thread_id, .. }
             | Event::CheckpointCaptured { thread_id, .. }
+            | Event::RepositoryCheckpointCaptured { thread_id, .. }
             | Event::ThreadPatched { thread_id, .. }
             | Event::LinkRequestRecorded { thread_id, .. }
             | Event::ContextHandoffUpdated { thread_id, .. }
@@ -619,6 +652,7 @@ impl Store {
                 | Event::RunFinished { .. }
                 | Event::RunRestarted { .. }
                 | Event::CheckpointCaptured { .. }
+                | Event::RepositoryCheckpointCaptured { .. }
                 | Event::LinkRequestRecorded { .. }
                 | Event::ContextHandoffUpdated { .. }
         ) {
@@ -913,6 +947,19 @@ impl Store {
                         thread
                             .checkpoints
                             .sort_by_key(|candidate| candidate.turn_count);
+                    }
+                }
+            }
+            Event::RepositoryCheckpointCaptured {
+                thread_id,
+                checkpoint,
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    if !thread.repository_checkpoints.iter().any(|candidate| {
+                        candidate.repository_path == checkpoint.repository_path
+                            && candidate.ordinal == checkpoint.ordinal
+                    }) {
+                        thread.repository_checkpoints.push(checkpoint.clone());
                     }
                 }
             }
@@ -1288,6 +1335,7 @@ mod tests {
                 unread: false,
                 tags: vec![],
                 checkpoints: vec![],
+                repository_checkpoints: vec![],
                 link_requests: Vec::new(),
                 context_handoffs: Vec::new(),
                 context_transfers: Vec::new(),

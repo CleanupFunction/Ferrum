@@ -41,6 +41,17 @@ pub type Reply = Result<Value, Value>;
 /// runtime, so their futures are `Send`; the WebAssembly build's are not.
 #[cfg(feature = "native")]
 pub type WorkspaceFuture<'a, T> = futures_util::future::BoxFuture<'a, T>;
+
+/// A repository a thread checkpoints in its own scope (see
+/// [`Workspace::checkpoint_repositories`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckpointRepository {
+    /// Where the thread works on it (the scope's `cwd`).
+    pub cwd: String,
+    pub label: String,
+    /// The repository it stands for (`repositoryPath`).
+    pub repository_path: String,
+}
 #[cfg(not(feature = "native"))]
 pub type WorkspaceFuture<'a, T> = futures_util::future::LocalBoxFuture<'a, T>;
 
@@ -262,6 +273,42 @@ pub trait Workspace: MaybeSendSync {
     /// The tree of `cwd`'s working copy (tracked and untracked files) as a
     /// git tree id, without touching the repository's index.
     fn capture_git_tree<'a>(&'a self, cwd: &'a str) -> WorkspaceFuture<'a, Option<String>>;
+    /// [`capture_git_tree`](Self::capture_git_tree) leaving out the repositories at `nested`
+    /// (absolute paths; those inside `cwd` that its `.gitmodules` does not list), so a nested
+    /// clone is not recorded as an embedded repository. A workspace without nested repository
+    /// checkpoints captures the whole folder.
+    fn capture_git_tree_excluding<'a>(
+        &'a self,
+        cwd: &'a str,
+        nested: &'a [String],
+    ) -> WorkspaceFuture<'a, Option<String>> {
+        let _ = nested;
+        self.capture_git_tree(cwd)
+    }
+    /// The repositories a thread checkpoints besides its own folder (`WorkspaceFolders.
+    /// forThread`): a task folder's worktrees when `worktree_path` lies in one, none for another
+    /// worktree, and for a thread in its project folder the Git folders the project holds and
+    /// tracks. None where the workspace keeps no such checkpoints.
+    fn checkpoint_repositories<'a>(
+        &'a self,
+        project_root: &'a str,
+        tracked: &'a [Value],
+        worktree_path: Option<&'a str>,
+    ) -> WorkspaceFuture<'a, Vec<CheckpointRepository>> {
+        let _ = (project_root, tracked, worktree_path);
+        boxed_future(async { Vec::new() })
+    }
+    /// The files that differ between two trees of the repository at `cwd`, as checkpoint file
+    /// summaries (`{path, kind: "modified", additions, deletions}`).
+    fn tree_changes<'a>(
+        &'a self,
+        cwd: &'a str,
+        from: &'a str,
+        to: &'a str,
+    ) -> WorkspaceFuture<'a, Vec<Value>> {
+        let _ = (cwd, from, to);
+        boxed_future(async { Vec::new() })
+    }
     /// `git.resolvePullRequest` or `git.preparePullRequestThread` (`method`
     /// without the `git.` prefix).
     fn pull_request<'a>(
