@@ -1683,6 +1683,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         });
         return Reply::Success(json!({"parentPath":parent,"entries":entries}));
     }
+    // The task folder a worktree belongs to: the recorded one whose root is the path or holds it.
+    if method == "workspace.taskFolder" {
+        let folder = params["worktreePath"]
+            .as_str()
+            .and_then(|path| crate::task_folders::find_containing(&state.local.data_dir, path));
+        return Reply::Success(json!({"taskFolder": folder}));
+    }
     if matches!(
         method,
         "workspace.layoutCommands" | "workspace.approveLayoutCommands"

@@ -15,6 +15,11 @@ Flows:
 - generated branch: the same, naming no branch: the worktree gets a temporary `t3/<hex>` one.
 - missing base: `baseRef` names no branch, tag or commit: refused, and no thread is made.
 - existing branch: the named branch already exists in the project: refused the same way.
+- task folder: the project folder is no repository but holds three (`a`, `b`, `services/api`),
+  a file and a plain folder; `baseRef: "HEAD"`, `branch: "feature"`. Compared too: the
+  folder `workspace.taskFolder` names (its repositories sorted), and its layout: links to the
+  project's other entries, and each repository a worktree on `feature`.
+- task folder with one repository: the same with `repositories: [a]`: the others are absent.
 """
 import argparse
 from contextlib import ExitStack
@@ -149,7 +154,65 @@ def existing_branch(server, root, log, tmp):
     return record
 
 
+def layout(path, depth=0):
+    """A task folder's tree, two levels deep: each entry a link (with its target), a worktree
+    (with its branch), or a folder (with what it holds)."""
+    root = Path(path)
+    out = {}
+    for entry in sorted(root.iterdir()) if root.is_dir() else []:
+        if entry.name == ".git":
+            continue
+        if entry.is_symlink():
+            out[entry.name] = f"link -> {os.readlink(entry)}"
+        elif (entry / ".git").is_file():
+            out[entry.name] = f"worktree on {git('-C', str(entry), 'rev-parse', '--abbrev-ref', 'HEAD')}"
+        elif entry.is_dir():
+            out[entry.name] = layout(entry, depth + 1) if depth < 2 else "dir"
+        else:
+            out[entry.name] = "file"
+    return out
+
+
+def plain_folder_with_repositories(root):
+    folder = root / "projects" / "workspace"
+    folder.mkdir(parents=True)
+    (folder / "AGENTS.md").write_text("Notes for agents\n")
+    (folder / "notes").mkdir()
+    (folder / "notes" / "todo.md").write_text("todo\n")
+    for name in ("a", "b", "services/api"):
+        repository(folder / name)
+    (folder / "services" / "README.md").write_text("services\n")
+    return folder
+
+
+def task_folder_flow(server, root, log, strategy):
+    folder = plain_folder_with_repositories(root)
+    record = launch_in(server, root, log, folder, strategy)
+    path = record["thread"]["worktreePath"]
+    found = server.rpc("workspace.taskFolder", {"worktreePath": path or ""}).get("value", {})
+    task = found.get("taskFolder")
+    if isinstance(task, dict):
+        task = {**task, "repositories": sorted(task.get("repositories", []), key=lambda r: r["worktreePath"])}
+    record["task folder"] = task
+    record["task folder layout"] = layout(path) if path else None
+    # Not a Git repository itself, so the project's own checkout has no worktree list to show.
+    record["worktree on disk"] = {"exists": bool(path) and Path(path).exists()}
+    return record
+
+
+def task_folder(server, root, log, tmp):
+    return task_folder_flow(server, root, log, {"type": "worktree", "baseRef": "HEAD", "branch": "feature"})
+
+
+def task_folder_selected(server, root, log, tmp):
+    folder_path = root / "projects" / "workspace" / "a"
+    return task_folder_flow(server, root, log, {"type": "worktree", "baseRef": "HEAD", "branch": "feature",
+                                                "repositories": [{"path": str(folder_path)}]})
+
+
 FLOWS = (("single repository", single_repository),
+         ("task folder", task_folder),
+         ("task folder with one repository", task_folder_selected),
          ("existing branch", existing_branch),
          ("generated branch", generated_branch),
          ("missing base", missing_base))

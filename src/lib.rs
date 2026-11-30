@@ -195,6 +195,8 @@ mod startup_trace;
 #[cfg(feature = "native")]
 pub mod statev2;
 #[cfg(feature = "native")]
+mod task_folders;
+#[cfg(feature = "native")]
 mod workflows;
 pub use access_http::{auth_error, trace_id};
 #[cfg(feature = "native")]

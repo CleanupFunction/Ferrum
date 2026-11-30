@@ -28,6 +28,8 @@ struct Preparation {
     branch: Option<String>,
     /// Start from the base as its remote has it (`startFromOrigin`).
     start_from_origin: bool,
+    /// The strategy as the launch gave it (its `repositories`, for a task folder).
+    strategy: Value,
 }
 
 async fn load(state: &AppState, thread_id: &str, run_id: &str) -> Option<Preparation> {
@@ -66,6 +68,7 @@ async fn load(state: &AppState, thread_id: &str, run_id: &str) -> Option<Prepara
             .filter(|b| !b.is_empty())
             .map(str::to_owned),
         start_from_origin: strategy["startFromOrigin"] == true,
+        strategy: strategy.clone(),
     })
 }
 
@@ -120,6 +123,20 @@ pub(crate) async fn check_base(
 ) -> Result<(), (String, String)> {
     let base_ref = strategy["baseRef"].as_str().unwrap_or_default();
     let start_from_origin = strategy["startFromOrigin"] == true;
+    // A plain project folder holding repositories gets a task folder; its base and branch are
+    // each repository's (`checkWorktreeBase` returns early for a planned non-repository).
+    if !std::path::Path::new(root).join(".git").exists() {
+        match crate::task_folders::plan(root, strategy).await {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(detail) => {
+                return Err((
+                    detail,
+                    "Pass `repositories` paths of this project's repositories.".into(),
+                ))
+            }
+        }
+    }
     if git(root, &["rev-parse", "--show-toplevel"]).await.is_none() {
         return Err((
             format!("Project \"{title}\" ({root}) is not a Git repository."),
@@ -325,7 +342,35 @@ pub(crate) async fn prepare(state: Arc<AppState>, command_id: &str, thread_id: &
                 if cancelled { "cancelled" } else { "failed" },
                 (!cancelled).then_some(detail.as_str()),
             );
-            if let Some((path, branch)) = created {
+            let task_folder = created
+                .as_ref()
+                .and_then(|(path, _)| {
+                    crate::task_folders::find_containing(&state.local.data_dir, path)
+                })
+                .filter(|folder| {
+                    created
+                        .as_ref()
+                        .is_some_and(|(path, _)| *path == folder.project_path)
+                });
+            if let (Some(folder), Some((_, branch))) = (&task_folder, &created) {
+                let kept = crate::task_folders::remove(folder, true, Some(branch)).await;
+                if kept.is_empty() {
+                    crate::task_folders::forget(&state.local.data_dir, &folder.root);
+                    let _ = dispatch(
+                        &state,
+                        json!({
+                            "type": "thread.metadata.update",
+                            "commandId": format!("{command_id}:cancel-workspace"),
+                            "threadId": thread_id,
+                            "worktreePath": null,
+                            "branch": null,
+                        }),
+                    )
+                    .await;
+                } else {
+                    tracing::warn!(?kept, "failed to remove an abandoned task folder");
+                }
+            } else if let Some((path, branch)) = created {
                 let removed = vcs(
                     &state,
                     "removeWorktree",
@@ -469,7 +514,16 @@ async fn run(
     if let Some(named) = &preparation.branch {
         branch_name = named.clone();
     }
-    let name_wanted = preparation.branch.is_none()
+    // A project folder holding several repositories gets a task folder.
+    let task_plan = crate::task_folders::plan(root, &preparation.strategy)
+        .await
+        .map_err(|detail| Failure {
+            detail: format!("Workspace preparation failed during provision worktree: {detail}"),
+            cancelled: false,
+        })?;
+    // A task folder's generated branch keeps its temporary name for now.
+    let name_wanted = task_plan.is_none()
+        && preparation.branch.is_none()
         && !preparation.message.is_empty()
         && branch::is_temporary_branch(&branch_name);
     let name_generation = async {
@@ -500,6 +554,30 @@ async fn run(
             }),
         )
         .await?;
+        if let Some(task_plan) = &task_plan {
+            // Each repository is fetched as its worktree is made.
+            tracker.stage_status(thread_id, "fetch", "skipped", None);
+            tracker.stage_status(thread_id, "checkout", "running", None);
+            let settings = state.settings.internal().unwrap_or_default();
+            let parent = crate::local_services::vcs::worktrees_parent(
+                &state.local.data_dir,
+                settings["worktreesDirectory"].as_str().unwrap_or_default(),
+            );
+            let (folder, branch) = crate::task_folders::create(
+                task_plan,
+                &preparation.project_id,
+                &branch_name,
+                preparation.branch.is_none(),
+                &preparation.base_ref,
+                preparation.start_from_origin,
+                &parent,
+                settings["worktreeSubmodules"].as_str(),
+            )
+            .await?;
+            crate::task_folders::put(&state.local.data_dir, &folder)
+                .map_err(|e| format!("Could not record the task folder: {e}"))?;
+            return Ok::<_, String>((folder.project_path, branch));
+        }
         // A base taken from its remote is fetched first (`fetchWorktreeBaseCommit`).
         let mut start_ref = preparation.base_ref.clone();
         let mut base_ref_name = preparation.base_ref.clone();

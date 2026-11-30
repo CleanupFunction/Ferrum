@@ -1,0 +1,701 @@
+//! A task folder: the worktree a thread gets of a project whose folder holds several Git
+//! repositories, as the reference's `TaskFolders` makes it (`workspaceStrategy.repositories`).
+//!
+//! The project folder's repositories are found as `WorkspaceFolders.discoverFolders` finds
+//! them: direct children whose `.git` is a directory, and the children of a plain child that
+//! are, skipping hidden names, `node_modules`, a child with a `.git` file (a linked worktree or a
+//! submodule), the root's `.gitmodules` paths and `t3.json` `ignoreRepositories`. A worktree
+//! launch of such a project makes `<worktrees>/<project folder>/<branch>-<hash>`: the project
+//! folder's other entries as links to the originals, and each selected repository as a worktree
+//! at the same place, on the launch's branch, started at that repository's own branch.
+//! The folder is recorded, so `workspace.taskFolder` names it.
+//!
+//! This covers a project folder that is not itself a repository. A repository project folder
+//! holding repositories, `.code-workspace` folders, tracked folders added by hand and
+//! `t3.json` `worktreeLayout` commands are not covered yet; such a launch keeps the plain
+//! single worktree.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// `TASK_FOLDER_DEFAULT_REPOSITORIES_MAX`: a launch that names no repositories takes them all,
+/// unless there are more than this.
+const DEFAULT_REPOSITORIES_MAX: usize = 8;
+
+/// One repository of a task folder (`TaskFolderRepository`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Repository {
+    pub repository_path: String,
+    pub worktree_path: String,
+    pub name: String,
+}
+
+/// A recorded task folder (`TaskFolder`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskFolder {
+    pub root: String,
+    pub project_id: String,
+    pub project_root: String,
+    pub anchor: String,
+    pub project_path: String,
+    pub project_is_worktree: bool,
+    pub repositories: Vec<Repository>,
+}
+
+/// What a launch makes: the project's repositories, and the ones selected for worktrees.
+#[derive(Clone, Debug)]
+pub(crate) struct Plan {
+    project_root: PathBuf,
+    /// Every repository found, selected or not: none of them is linked into the folder.
+    tracked: Vec<PathBuf>,
+    selected: Vec<PathBuf>,
+}
+
+fn hidden_or_skipped(name: &str) -> bool {
+    name.starts_with('.') || name == "node_modules"
+}
+
+/// Whether `path` holds its own history (`.git` is a directory).
+fn owns_history(path: &Path) -> bool {
+    path.join(".git").is_dir()
+}
+
+fn sorted_children(dir: &Path) -> Vec<PathBuf> {
+    let mut children: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    // The reference sorts names as JavaScript does (UTF-16 code units); for the names a
+    // project folder holds this is byte order.
+    children.sort();
+    children
+}
+
+/// The `.gitmodules` paths of the repository at `root`, as Git reads them.
+async fn submodule_paths(root: &Path) -> BTreeSet<PathBuf> {
+    let file = root.join(".gitmodules");
+    if !file.is_file() {
+        return BTreeSet::new();
+    }
+    let output = crate::login_shell::tokio_command("git")
+        .args(["config", "--file"])
+        .arg(&file)
+        .args(["--get-regexp", r"^submodule\..*\.path$"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    let Ok(output) = output else {
+        return BTreeSet::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            line.split_once(' ')
+                .map(|(_, path)| path.trim_end_matches('/'))
+        })
+        .map(|path| root.join(path))
+        .collect()
+}
+
+/// `t3.json`'s `ignoreRepositories`, as paths under the project folder.
+fn ignored(root: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(root.join("t3.json")) else {
+        return Vec::new();
+    };
+    let Ok(config) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    config["ignoreRepositories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|path| root.join(path.trim_end_matches('/')))
+        .collect()
+}
+
+/// `discoverFolders`: the project folder's repositories, in the order it lists them.
+pub(crate) async fn discover(root: &Path) -> Vec<PathBuf> {
+    let submodules = submodule_paths(root).await;
+    let ignored = ignored(root);
+    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut consider = |path: PathBuf, found: &mut Vec<PathBuf>| {
+        if submodules.contains(&path) || ignored.iter().any(|i| path.starts_with(i)) {
+            return;
+        }
+        let Ok(real) = std::fs::canonicalize(&path) else {
+            return;
+        };
+        if real == real_root || !real.starts_with(&real_root) || !seen.insert(real) {
+            return;
+        }
+        found.push(path);
+    };
+    for child in sorted_children(root) {
+        let name = child
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if hidden_or_skipped(name) || !child.is_dir() {
+            continue;
+        }
+        let git = child.join(".git");
+        if git.is_dir() {
+            consider(child, &mut found);
+        } else if !git.exists() {
+            // A plain folder: its own children are looked at once more.
+            for grandchild in sorted_children(&child) {
+                let name = grandchild
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                if !hidden_or_skipped(name) && grandchild.is_dir() && owns_history(&grandchild) {
+                    consider(grandchild, &mut found);
+                }
+            }
+        }
+    }
+    found
+}
+
+async fn git_ok(cwd: &Path, args: &[&str]) -> Option<String> {
+    let output = crate::login_shell::tokio_command("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+async fn has_commit(repository: &Path, revision: &str) -> bool {
+    git_ok(
+        repository,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{revision}^{{commit}}"),
+        ],
+    )
+    .await
+    .is_some()
+}
+
+/// `plan`: the task folder a worktree launch of `root` makes, or `None` for a plain worktree.
+/// Only a project folder that is not itself a repository is planned here (see the module doc).
+pub(crate) async fn plan(root: &str, strategy: &Value) -> Result<Option<Plan>, String> {
+    let project_root = PathBuf::from(root);
+    if project_root.join(".git").exists() {
+        return Ok(None);
+    }
+    let tracked = discover(&project_root).await;
+    let requested = strategy.get("repositories").and_then(Value::as_array);
+    if tracked.is_empty() && requested.is_none_or(|r| r.is_empty()) {
+        return Ok(None);
+    }
+    let mut selected: Vec<PathBuf> = match requested {
+        // All of them, or none above the default limit (a task folder still).
+        None if tracked.len() <= DEFAULT_REPOSITORIES_MAX => tracked.clone(),
+        None => Vec::new(),
+        Some(requested) => {
+            let mut chosen = Vec::new();
+            for entry in requested {
+                let raw = entry["path"].as_str().unwrap_or_default().trim();
+                let path = if Path::new(raw).is_absolute() {
+                    PathBuf::from(raw)
+                } else {
+                    project_root.join(raw)
+                };
+                let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let found = tracked
+                    .iter()
+                    .find(|t| std::fs::canonicalize(t).is_ok_and(|r| r == real));
+                match found {
+                    Some(found) if !chosen.contains(found) => chosen.push(found.clone()),
+                    Some(_) => {}
+                    None => {
+                        return Err(format!("{raw} is not one of this project's repositories."))
+                    }
+                }
+            }
+            chosen
+        }
+    };
+    // A repository with no commit yet has nothing to check out.
+    let mut with_commits = Vec::new();
+    for repository in selected.drain(..) {
+        if has_commit(&repository, "HEAD").await {
+            with_commits.push(repository);
+        }
+    }
+    Ok(Some(Plan {
+        project_root,
+        tracked,
+        selected: with_commits,
+    }))
+}
+
+/// `allocateRoot`: `<parent>/<project folder>/<branch prefix>-<hash>`, the first that is free.
+fn allocate_root(
+    parent: &Path,
+    project_id: &str,
+    anchor: &Path,
+    branch: &str,
+) -> std::io::Result<PathBuf> {
+    let hash = hex::encode(Sha256::digest(
+        format!("{project_id}\0{}\0{branch}", anchor.display()).as_bytes(),
+    ));
+    let mut prefix = String::new();
+    for c in branch.replace('/', "-").chars() {
+        if prefix.len() + c.len_utf8() > 23 {
+            break;
+        }
+        prefix.push(c);
+    }
+    let folder = anchor
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "workspace".into());
+    let dir = parent.join(folder);
+    std::fs::create_dir_all(&dir)?;
+    let base = format!("{prefix}-{}", &hash[..16]);
+    let mut candidate = dir.join(&base);
+    let mut suffix = 2;
+    loop {
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = dir.join(format!("{base}-{suffix}"));
+                suffix += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// `linkFolder`: `destination` holds a link to each entry of `source` but `.git` and the
+/// tracked repositories (a selected one becomes a worktree there; an unselected one is left
+/// out); a folder that leads to a tracked repository is made, and looked into.
+fn link_folder(source: &Path, destination: &Path, tracked: &[PathBuf]) -> std::io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in sorted_children(source) {
+        let Some(name) = entry.file_name() else {
+            continue;
+        };
+        if name == ".git" || tracked.iter().any(|t| t == &entry) {
+            continue;
+        }
+        let target = destination.join(name);
+        if tracked.iter().any(|t| t.starts_with(&entry)) {
+            link_folder(&entry, &target, tracked)?;
+        } else {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&entry, &target)?;
+            #[cfg(not(unix))]
+            return Err(std::io::Error::other("task folders need symbolic links"));
+        }
+    }
+    Ok(())
+}
+
+/// `repositoryStart`: where a repository's worktree starts, and the base it records. The
+/// launch's base names a branch here when the repository has it (locally or on `origin`);
+/// otherwise the repository's own default branch, else its current one.
+async fn repository_start(
+    repository: &Path,
+    base_ref: &str,
+    from_origin: bool,
+) -> (String, String) {
+    let local = base_ref.strip_prefix("refs/heads/").unwrap_or(base_ref);
+    let wanted = local.strip_prefix("origin/").unwrap_or(local);
+    let exists = |name: String| async move { has_commit(repository, &name).await };
+    let branch = if !wanted.is_empty()
+        && wanted != "HEAD"
+        && (exists(format!("refs/heads/{wanted}")).await
+            || exists(format!("refs/remotes/origin/{wanted}")).await)
+    {
+        Some(wanted.to_owned())
+    } else {
+        match git_ok(
+            repository,
+            &[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+            ],
+        )
+        .await
+        {
+            Some(default) => Some(
+                default
+                    .strip_prefix("origin/")
+                    .unwrap_or(&default)
+                    .to_owned(),
+            ),
+            None => git_ok(repository, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await,
+        }
+    };
+    let start = match &branch {
+        Some(b) if exists(format!("refs/heads/{b}")).await => b.clone(),
+        Some(b) if exists(format!("refs/remotes/origin/{b}")).await => format!("origin/{b}"),
+        _ => "HEAD".to_owned(),
+    };
+    if from_origin && start != "HEAD" {
+        let name = start.strip_prefix("origin/").unwrap_or(&start).to_owned();
+        if git_ok(
+            repository,
+            &["fetch", "--quiet", "--no-tags", "origin", &name],
+        )
+        .await
+        .is_some()
+        {
+            if let Some(commit) = git_ok(
+                repository,
+                &["rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"],
+            )
+            .await
+            {
+                return (commit, format!("refs/remotes/origin/{name}"));
+            }
+        }
+    }
+    (start.clone(), start)
+}
+
+/// Whether `name` would collide with a branch of `repository`: the same, or one nested in it,
+/// or one it nests in.
+async fn collides(repository: &Path, name: &str) -> bool {
+    if has_commit(repository, &format!("refs/heads/{name}")).await {
+        return true;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    for depth in 1..parts.len() {
+        if has_commit(
+            repository,
+            &format!("refs/heads/{}", parts[..depth].join("/")),
+        )
+        .await
+        {
+            return true;
+        }
+    }
+    git_ok(
+        repository,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            &format!("refs/heads/{name}/"),
+        ],
+    )
+    .await
+    .is_some_and(|found| !found.is_empty())
+}
+
+/// `freeBranchName`: `name`, else `name-2` … `name-50`, the first no repository has.
+async fn free_branch_name(repositories: &[PathBuf], name: &str) -> String {
+    for attempt in 1..=50 {
+        let candidate = if attempt == 1 {
+            name.to_owned()
+        } else {
+            format!("{name}-{attempt}")
+        };
+        let mut taken = false;
+        for repository in repositories {
+            if collides(repository, &candidate).await {
+                taken = true;
+                break;
+            }
+        }
+        if !taken {
+            return candidate;
+        }
+    }
+    name.to_owned()
+}
+
+/// `create`: the task folder for `plan`, on `branch` (`temporary` when the launch named none,
+/// which may then be flattened to `t3-<token>`). Returns the folder and the branch it used.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create(
+    plan: &Plan,
+    project_id: &str,
+    branch: &str,
+    temporary: bool,
+    base_ref: &str,
+    from_origin: bool,
+    parent: &Path,
+    submodules: Option<&str>,
+) -> Result<(TaskFolder, String), String> {
+    let mut branch = branch.to_owned();
+    if temporary && branch.contains('/') {
+        let first = branch.split('/').next().unwrap_or_default().to_owned();
+        for repository in &plan.selected {
+            if has_commit(repository, &format!("refs/heads/{first}")).await {
+                branch = branch.replace('/', "-");
+                break;
+            }
+        }
+    }
+    let branch = free_branch_name(&plan.selected, &branch).await;
+    let anchor = plan.project_root.clone();
+    let root = allocate_root(parent, project_id, &anchor, &branch)
+        .map_err(|e| format!("Could not create the task folder: {e}"))?;
+    let mut folder = TaskFolder {
+        root: root.display().to_string(),
+        project_id: project_id.to_owned(),
+        project_root: plan.project_root.display().to_string(),
+        anchor: anchor.display().to_string(),
+        project_path: root.display().to_string(),
+        project_is_worktree: false,
+        repositories: Vec::new(),
+    };
+    let made = async {
+        link_folder(&plan.project_root, &root, &plan.tracked)
+            .map_err(|e| format!("Could not link the project folder: {e}"))?;
+        for repository in &plan.selected {
+            let relative = repository.strip_prefix(&anchor).unwrap_or(repository);
+            let worktree = root.join(relative);
+            if let Some(dir) = worktree.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            let (start, base) = repository_start(repository, base_ref, from_origin).await;
+            let name = repository
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            crate::local_services::vcs::create_worktree_at(
+                &repository.display().to_string(),
+                &start,
+                &branch,
+                &base,
+                &worktree.display().to_string(),
+                submodules,
+            )
+            .await
+            .map_err(|error| {
+                let detail = error["detail"]
+                    .as_str()
+                    .or(error["message"].as_str())
+                    .unwrap_or("git worktree add failed");
+                format!("Could not create the {name} worktree: {detail}")
+            })?;
+            folder.repositories.push(Repository {
+                repository_path: repository.display().to_string(),
+                worktree_path: worktree.display().to_string(),
+                name,
+            });
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    if let Err(error) = made {
+        // What was made goes again, so a failed launch leaves nothing behind.
+        remove(&folder, true, Some(&branch)).await;
+        return Err(error);
+    }
+    Ok((folder, branch))
+}
+
+/// Removes a task folder: its repositories' worktrees (deepest first, with their branch when
+/// `branch` is given), its links and its root. Returns the paths it had to keep.
+pub(crate) async fn remove(folder: &TaskFolder, force: bool, branch: Option<&str>) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut repositories = folder.repositories.clone();
+    repositories.sort_by_key(|r| std::cmp::Reverse(r.worktree_path.len()));
+    for repository in &repositories {
+        let removed = crate::local_services::vcs::remove_worktree(
+            &repository.repository_path,
+            &repository.worktree_path,
+            force,
+        )
+        .await;
+        match removed {
+            Ok(_) => {
+                if let Some(branch) = branch {
+                    let _ = git_ok(
+                        Path::new(&repository.repository_path),
+                        &["branch", "-D", branch],
+                    )
+                    .await;
+                }
+            }
+            Err(_) => kept.push(repository.worktree_path.clone()),
+        }
+    }
+    if kept.is_empty() {
+        remove_links(Path::new(&folder.root));
+        let _ = std::fs::remove_dir_all(&folder.root);
+    }
+    kept
+}
+
+/// Removes the links (and the folders holding only links) under `dir`.
+fn remove_links(dir: &Path) {
+    for entry in sorted_children(dir) {
+        if entry.is_symlink() {
+            let _ = std::fs::remove_file(&entry);
+        } else if entry.is_dir() {
+            remove_links(&entry);
+            let _ = std::fs::remove_dir(&entry);
+        }
+    }
+}
+
+/// The recorded task folders (`TaskFolderStore`), kept in the server's data folder.
+fn store_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("task-folders.json")
+}
+
+fn read_all(data_dir: &Path) -> Vec<TaskFolder> {
+    std::fs::read(store_path(data_dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Records `folder`, replacing one with its root.
+pub(crate) fn put(data_dir: &Path, folder: &TaskFolder) -> std::io::Result<()> {
+    let mut all = read_all(data_dir);
+    all.retain(|f| f.root != folder.root);
+    all.push(folder.clone());
+    all.sort_by(|a, b| a.root.cmp(&b.root));
+    let bytes = serde_json::to_vec_pretty(&all).map_err(std::io::Error::other)?;
+    std::fs::write(store_path(data_dir), bytes)
+}
+
+/// Forgets the folder at `root`.
+pub(crate) fn forget(data_dir: &Path, root: &str) {
+    let mut all = read_all(data_dir);
+    let before = all.len();
+    all.retain(|f| f.root != root);
+    if all.len() != before {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&all) {
+            let _ = std::fs::write(store_path(data_dir), bytes);
+        }
+    }
+}
+
+/// `findContaining`: the recorded folder whose root is `path` or holds it, the deepest first.
+pub(crate) fn find_containing(data_dir: &Path, path: &str) -> Option<TaskFolder> {
+    let target = Path::new(path);
+    if !target.is_absolute() {
+        return None;
+    }
+    let real = std::fs::canonicalize(target).ok();
+    let mut all = read_all(data_dir);
+    all.sort_by_key(|f| std::cmp::Reverse(f.root.len()));
+    all.into_iter().find(|folder| {
+        let root = Path::new(&folder.root);
+        let real_root = std::fs::canonicalize(root).ok();
+        target.starts_with(root)
+            || real.as_deref().is_some_and(|r| {
+                r.starts_with(root) || real_root.as_deref().is_some_and(|rr| r.starts_with(rr))
+            })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repository(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git") // parity-env: test repository, no server
+                    .args(args)
+                    .current_dir(path)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        git(&["init", "-qb", "main"]);
+        std::fs::write(path.join("README.md"), "x\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.email=t@example.test",
+            "-c",
+            "user.name=T",
+            "commit",
+            "-qm",
+            "x",
+        ]);
+    }
+
+    #[tokio::test]
+    async fn a_project_folders_repositories_are_found_as_the_reference_finds_them() {
+        let root = std::env::temp_dir().join(format!("t3-tf-{}", crate::platform::uuid_v4()));
+        for repo in ["a", "b", "services/api", ".hidden", "node_modules/x"] {
+            repository(&root.join(repo));
+        }
+        // A linked worktree's `.git` is a file: skipped, and not looked into.
+        std::fs::create_dir_all(root.join("linked")).unwrap();
+        std::fs::write(root.join("linked/.git"), "gitdir: elsewhere\n").unwrap();
+        repository(&root.join("vendored"));
+        std::fs::write(
+            root.join("t3.json"),
+            r#"{"ignoreRepositories": ["vendored"]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        let found: Vec<String> = discover(&root)
+            .await
+            .iter()
+            .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(found, ["a", "b", "services/api"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_task_folders_root_is_named_by_its_branch_and_project() {
+        let parent =
+            std::env::temp_dir().join(format!("t3-tf-root-{}", crate::platform::uuid_v4()));
+        let anchor = Path::new("/projects/app");
+        let first = allocate_root(
+            &parent,
+            "project:p",
+            anchor,
+            "feature/very-long-branch-name-here",
+        )
+        .unwrap();
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(first.starts_with(parent.join("app")));
+        assert!(name.starts_with("feature-very-long-branc-"), "{name}");
+        assert_eq!(name.len(), "feature-very-long-branc-".len() + 16);
+        // The same again is taken: the next is `-2`.
+        let second = allocate_root(
+            &parent,
+            "project:p",
+            anchor,
+            "feature/very-long-branch-name-here",
+        )
+        .unwrap();
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            format!("{name}-2")
+        );
+        std::fs::remove_dir_all(&parent).ok();
+    }
+}
