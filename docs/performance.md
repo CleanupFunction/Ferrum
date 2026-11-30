@@ -169,7 +169,7 @@ The same 35-minute load then ran again, each build on its own fresh copy of the 
 Ferrum now uses less CPU and memory than the reference under this load. It is still slower on two reads:
 
 - **`getThreadProjection`:** p99 is 105 ms against 74 ms, though Ferrum's maximum is lower (171 ms against 252 ms). Reading a window and building its answer takes at most 83 ms on any thread of the database, on an idle machine. That was measured by an opt-in test that compares every thread's window answer with its whole-thread answer (7,236 threads).
-- **`subscribeThread`:** p50 is 232 ms against 79 ms. A snapshot's window can hold up to 502 rows, against 77 for `getThreadProjection`, and Ferrum reads each of those rows' whole record, tool output included, to build the wire items. The reference folds a finished turn's work rows (`deferWork`) and reads less. Each run has only 3 first snapshots (one per watched thread), so these figures are rough.
+- **`subscribeThread`:** p50 is 232 ms against 79 ms. Where that time goes is not yet measured. One likely part: a snapshot's window can hold up to 502 rows, against 77 for `getThreadProjection`, and Ferrum reads each row's whole record, tool output included. The reference's window query folds a finished turn's work rows (`deferWork`), so it reads fewer of them. Each run has only 3 first snapshots (one per watched thread), so these figures are rough.
 - **`searchThreads`** is also slower (97 against 67 ms at p50), unchanged by this work.
 
 ### Side by side on a copy of a real database
