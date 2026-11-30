@@ -5,7 +5,9 @@
 //! configured server, or an `opencode serve` of its own, with T3's MCP server
 //! registered (`POST /mcp`) and the directory's event stream (`GET /event`)
 //! open. The OpenCode session (`ses_…`) is the native thread; a later session
-//! resumes it with `GET /session/<id>`.
+//! resumes it with `GET /session/<id>`, moving it to the server's directory
+//! (`GET /path`, `POST /experimental/control-plane/move-session`) when it
+//! lives in another.
 //!
 //! A turn sends `POST /session/<id>/prompt_async` with a message id T3 picks,
 //! then follows the event stream: text, reasoning and tool parts become
@@ -272,6 +274,8 @@ fn sdk_method(method: &reqwest::Method, path: &str) -> &'static str {
         ("POST", ["question", _, "reply"]) => "question.reply",
         ("GET", ["provider"]) => "config.providers",
         ("POST", ["mcp"]) => "mcp.add",
+        ("GET", ["path"]) => "path.get",
+        ("POST", ["experimental", "control-plane", "move-session"]) => "session.move",
         _ => "unknown",
     }
 }
@@ -368,6 +372,40 @@ impl OpenCode {
             .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
             .collect();
         format!("msg_{encoded:012x}{random}")
+    }
+
+    /// Moves a resumed session left in another directory (a thread handed to
+    /// a worktree) to this server's, as the reference's resume does: OpenCode
+    /// 1.x runs a session, and publishes its events, in the directory it lives
+    /// in. False when either call fails, which fails the resume.
+    async fn follow(&self, id: &str, session: &Value) -> bool {
+        if session["directory"].as_str() == Some(self.cwd.as_str()) {
+            return true;
+        }
+        let Ok(paths) = self
+            .call(reqwest::Method::GET, "/path", None, REQUEST_TIMEOUT)
+            .await
+        else {
+            return false;
+        };
+        let directory = &paths["directory"];
+        if session["directory"] == *directory {
+            return true;
+        }
+        // As JSON.stringify writes it: no `directory` when `path.get` gave none.
+        let mut destination = serde_json::Map::new();
+        if !directory.is_null() {
+            destination.insert("directory".into(), directory.clone());
+        }
+        let body = json!({"sessionID": id, "destination": destination});
+        self.call(
+            reqwest::Method::POST,
+            "/experimental/control-plane/move-session",
+            Some(&body),
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .is_ok()
     }
 
     /// A call as the 1.x SDK makes it: the directory as `?directory=` on a
@@ -824,7 +862,7 @@ async fn open(
             .call(reqwest::Method::GET, &path, None, REQUEST_TIMEOUT)
             .await
         {
-            if session["id"].is_string() {
+            if session["id"].is_string() && oc.follow(resume, &session).await {
                 oc.session = resume.to_owned();
                 oc.permission = session["permission"].clone();
                 return Ok((oc, true));
