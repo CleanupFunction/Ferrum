@@ -14,9 +14,14 @@ both=(--original-command "$reference" --rust-command "$server")
 
 # Run one suite and print how long it took, for balancing the shards.
 run() {
-  local started=$SECONDS
-  "$@"
+  local started=$SECONDS status=0
+  "$@" || status=$?
   echo "::notice title=parity ${shard}::$(basename "$2") took $((SECONDS - started)) s"
+  if [ "$status" -ne 0 ]; then
+    # The suite's own output says which checks failed; this names the suite and its exit code.
+    echo "::error title=parity ${shard}::$(basename "$2") exited with code $status"
+    return "$status"
+  fi
 }
 
 case "$shard" in
