@@ -2849,7 +2849,19 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     params["ignoreWhitespace"].as_bool().unwrap_or(true),
                 )
                 .await;
-                json!({"fromTurnCount":from,"toTurnCount":to,"threadId":params["threadId"],"diff":diff})
+                let mut reply = json!({"fromTurnCount":from,"toTurnCount":to,"threadId":params["threadId"],"diff":diff});
+                if let Some(repositories) = repository_diffs(
+                    &thread,
+                    from,
+                    to,
+                    &to_checkpoint.cwd,
+                    params["ignoreWhitespace"].as_bool().unwrap_or(true),
+                )
+                .await
+                {
+                    reply["repositories"] = json!(repositories);
+                }
+                reply
             }
         }
         "orchestration.getFullThreadDiff" => {
@@ -2901,7 +2913,19 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     params["ignoreWhitespace"].as_bool().unwrap_or(true),
                 )
                 .await;
-                json!({"fromTurnCount":0,"toTurnCount":to,"threadId":params["threadId"],"diff":diff})
+                let mut reply = json!({"fromTurnCount":0,"toTurnCount":to,"threadId":params["threadId"],"diff":diff});
+                if let Some(repositories) = repository_diffs(
+                    &thread,
+                    0,
+                    to,
+                    &to_checkpoint.cwd,
+                    params["ignoreWhitespace"].as_bool().unwrap_or(true),
+                )
+                .await
+                {
+                    reply["repositories"] = json!(repositories);
+                }
+                reply
             }
         }
         "orchestration.getTurnItem" => {
@@ -3111,6 +3135,80 @@ pub(crate) fn fold_project_rows_into_settings(
         }
         settings[legacy] = Value::Object(values);
     }
+}
+
+/// `repositoryDiffs`: each nested repository's changes between turns `from` and `to`, from
+/// its first to its last checkpoint in that range, with its path from the thread's folder
+/// (`root`). `None` when the thread checkpoints no repository besides its own folder.
+async fn repository_diffs(
+    thread: &crate::Thread,
+    from: u64,
+    to: u64,
+    root: &str,
+    ignore_whitespace: bool,
+) -> Option<Vec<Value>> {
+    if thread.repository_checkpoints.is_empty() {
+        return None;
+    }
+    let mut repositories: Vec<&str> = thread
+        .repository_checkpoints
+        .iter()
+        .map(|checkpoint| checkpoint.repository_path.as_str())
+        .collect();
+    // In scope order: by scope id, which follows the repository's path.
+    repositories
+        .sort_by_key(|path| crate::thread_projection::repository_scope_id(&thread.id, path));
+    repositories.dedup();
+    let mut out = Vec::new();
+    for repository in repositories {
+        let mut range: Vec<&crate::RepositoryCheckpoint> = thread
+            .repository_checkpoints
+            .iter()
+            .filter(|checkpoint| {
+                checkpoint.repository_path == repository
+                    && (from..=to).contains(&checkpoint.ordinal)
+            })
+            .collect();
+        range.sort_by_key(|checkpoint| checkpoint.ordinal);
+        let (Some(first), Some(last)) = (range.first(), range.last()) else {
+            continue;
+        };
+        if first.ordinal == last.ordinal {
+            continue;
+        }
+        let diff = git_diff_checkpoint(&last.cwd, &first.tree, &last.tree, ignore_whitespace).await;
+        if diff.is_empty() {
+            continue;
+        }
+        out.push(json!({
+            "name": if last.label.is_empty() {
+                std::path::Path::new(&last.cwd)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                last.label.clone()
+            },
+            "repositoryPath": repository,
+            "relativePath": relative_path(root, &last.cwd),
+            "diff": diff,
+        }));
+    }
+    Some(out)
+}
+
+/// `path.relative(from, to)` with `/` separators.
+fn relative_path(from: &str, to: &str) -> String {
+    let from: Vec<_> = std::path::Path::new(from).components().collect();
+    let to: Vec<_> = std::path::Path::new(to).components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut parts: Vec<String> = vec!["..".to_owned(); from.len() - common];
+    parts.extend(
+        to[common..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+    );
+    parts.join("/")
 }
 
 async fn git_diff_checkpoint(

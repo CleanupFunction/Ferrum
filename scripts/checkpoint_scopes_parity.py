@@ -20,6 +20,9 @@ Compared after the run settles (from the thread's projection):
   `capturedAt` are not compared: the root's file summary is a separate gap.
 - The checkpoint turn items: still one, on the root scope.
 - Whether the root's turn diff (`getTurnDiff` 0 to 1) names `vendor/lib`.
+- The turn diffs themselves: `getTurnDiff` 0 to 1 and 1 to 1, and `getFullThreadDiff` to 1,
+  with their `repositories` (each repository's name, paths and diff), or none when the thread
+  checkpoints no repository.
 
 All data is fake: temporary homes, local repositories and a fake CLI.
 """
@@ -108,6 +111,11 @@ def observe(server, root, folder):
         for item in final.get("turnItems", []) if item.get("type") == "checkpoint"]
     diff = server.rpc("orchestration.getTurnDiff", {"threadId": THREAD, "fromTurnCount": 0, "toTurnCount": 1})
     record["root diff names vendor/lib"] = "vendor/lib" in str(diff.get("value", {}).get("diff"))
+    record["turn diff 0 to 1"] = diff
+    record["turn diff 1 to 1"] = server.rpc("orchestration.getTurnDiff",
+                                            {"threadId": THREAD, "fromTurnCount": 1, "toTurnCount": 1})
+    record["full thread diff to 1"] = server.rpc("orchestration.getFullThreadDiff",
+                                                 {"threadId": THREAD, "toTurnCount": 1})
     return record
 
 
