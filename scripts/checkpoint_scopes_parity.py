@@ -12,6 +12,9 @@ Flows:
   `vendor/lib`. A fake Codex turn edits `README.md` in both.
 - untouched clone: the same, but the turn edits only the project's `README.md`: the clone gets
   no scope.
+- submodule: the project holds a submodule at `modules/sub` (added with `git submodule add`
+  from a repository outside it), and the turn edits the submodule's `README.md`. The
+  submodule gets a scope; the root keeps its gitlink.
 
 Compared after the run settles (from the thread's projection):
 - `checkpointScopes`: every field. Times and ids are masked; the id keeps its form.
@@ -134,8 +137,19 @@ def untouched_clone(server, root, tmp):
     return observe(server, root, project_with_clone(root))
 
 
+def submodule(server, root, tmp):
+    source = root / "sources" / "sub"
+    repository(source)
+    folder = root / "projects" / "app"
+    repository(folder)
+    git("-C", str(folder), "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "modules/sub")
+    git("-C", str(folder), "-c", "user.email=test@example.test", "-c", "user.name=Parity", "commit", "-qm", "Submodule")
+    return observe(server, root, folder)
+
+
 FLOWS = (("clone in the project", clone_in_project, {"README.md": "# project\n", "vendor/lib/README.md": "# clone\n"}),
-         ("untouched clone", untouched_clone, {"README.md": "# project\n"}))
+         ("untouched clone", untouched_clone, {"README.md": "# project\n"}),
+         ("submodule", submodule, {"modules/sub/README.md": "# submodule\n"}))
 
 
 def mask(value, tmp):
