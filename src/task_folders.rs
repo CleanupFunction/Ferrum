@@ -78,9 +78,14 @@ fn sorted_children(dir: &Path) -> Vec<PathBuf> {
 
 /// The `.gitmodules` paths of the repository at `root`, as Git reads them.
 async fn submodule_paths(root: &Path) -> BTreeSet<PathBuf> {
+    gitmodules_paths(root).await.into_iter().collect()
+}
+
+/// [`submodule_paths`] in the order the file lists them.
+async fn gitmodules_paths(root: &Path) -> Vec<PathBuf> {
     let file = root.join(".gitmodules");
     if !file.is_file() {
-        return BTreeSet::new();
+        return Vec::new();
     }
     let output = crate::login_shell::tokio_command("git")
         .args(["config", "--file"])
@@ -91,7 +96,7 @@ async fn submodule_paths(root: &Path) -> BTreeSet<PathBuf> {
         .output()
         .await;
     let Ok(output) = output else {
-        return BTreeSet::new();
+        return Vec::new();
     };
     String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -120,45 +125,132 @@ pub(crate) async fn submodule_relative_paths(root: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// `WorkspaceFolders.forThread`'s Git folders: a task folder's worktrees when `worktree_path`
-/// lies in one, none for another worktree, and for a thread in its project folder the Git
-/// folders the project holds and tracks. Submodules are not included.
+/// `WorkspaceFolders.forThread`'s Git folders, then their `submodules`: a task folder's
+/// worktrees when `worktree_path` lies in one, none for another worktree, and for a thread in
+/// its project folder the Git folders the project holds and tracks; then the initialized
+/// submodules inside the thread's folder and each of those, recursively.
 pub(crate) async fn thread_repositories(
     data_dir: &Path,
     project_root: &str,
     tracked: &[Value],
     worktree_path: Option<&str>,
 ) -> Vec<crate::workspace::CheckpointRepository> {
-    if let Some(worktree_path) = worktree_path {
-        let Some(folder) = find_containing(data_dir, worktree_path) else {
-            return Vec::new();
-        };
-        return folder
-            .repositories
+    let folders: Vec<crate::workspace::CheckpointRepository> = match worktree_path {
+        Some(worktree_path) => find_containing(data_dir, worktree_path)
+            .map(|folder| {
+                folder
+                    .repositories
+                    .into_iter()
+                    .map(|repository| crate::workspace::CheckpointRepository {
+                        cwd: repository.worktree_path,
+                        label: repository.name,
+                        repository_path: repository.repository_path,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None if project_root.is_empty() => Vec::new(),
+        None => list(Path::new(project_root), tracked)
+            .await
             .into_iter()
-            .map(|repository| crate::workspace::CheckpointRepository {
-                cwd: repository.worktree_path,
-                label: repository.name,
-                repository_path: repository.repository_path,
+            .filter(|folder| folder["state"] == "git")
+            .filter_map(|folder| {
+                let path = folder["path"].as_str()?.to_owned();
+                Some(crate::workspace::CheckpointRepository {
+                    cwd: path.clone(),
+                    label: folder["name"].as_str().unwrap_or_default().to_owned(),
+                    repository_path: path,
+                })
             })
-            .collect();
+            .collect(),
+    };
+    // A worktree can outlive its project; its submodules are then named by where they are.
+    let own = worktree_path.unwrap_or(project_root);
+    if own.is_empty() {
+        return folders;
     }
-    if project_root.is_empty() {
-        return Vec::new();
+    let identity = if project_root.is_empty() {
+        own
+    } else {
+        project_root
+    };
+    let mut roots = vec![(PathBuf::from(own), PathBuf::from(identity))];
+    roots.extend(folders.iter().map(|folder| {
+        (
+            PathBuf::from(&folder.cwd),
+            PathBuf::from(&folder.repository_path),
+        )
+    }));
+    let mut budget = Budget {
+        left: THREAD_SUBMODULES_MAX,
+        visited: roots.iter().map(|(path, _)| real_path(path)).collect(),
+    };
+    let mut found = Vec::new();
+    for (path, identity) in &roots {
+        submodules_below(path, identity, &mut budget, &mut found).await;
     }
-    list(Path::new(project_root), tracked)
-        .await
-        .into_iter()
-        .filter(|folder| folder["state"] == "git")
-        .filter_map(|folder| {
-            let path = folder["path"].as_str()?.to_owned();
-            Some(crate::workspace::CheckpointRepository {
-                cwd: path.clone(),
-                label: folder["name"].as_str().unwrap_or_default().to_owned(),
-                repository_path: path,
-            })
-        })
-        .collect()
+    let taken: BTreeSet<String> = roots.iter().map(|(p, _)| p.display().to_string()).collect();
+    found.retain(|folder| !taken.contains(&folder.cwd));
+    let mut all = folders;
+    all.extend(found);
+    all
+}
+
+/// `THREAD_SUBMODULES_MAX`: each one costs a status per turn.
+const THREAD_SUBMODULES_MAX: usize = 32;
+
+/// One listing's room for submodules: a `.gitmodules` file is untrusted, and one that
+/// repeats a path or leads back to its parent would otherwise be walked without end.
+struct Budget {
+    left: usize,
+    visited: BTreeSet<PathBuf>,
+}
+
+/// `submodulesBelow`: the initialized submodules `root`'s `.gitmodules` lists, each followed by
+/// its own, named after the same path under `identity` (the checkout `root` stands for).
+fn submodules_below<'a>(
+    root: &'a Path,
+    identity: &'a Path,
+    budget: &'a mut Budget,
+    found: &'a mut Vec<crate::workspace::CheckpointRepository>,
+) -> futures_util::future::BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let mut relatives: Vec<String> = Vec::new();
+        for path in gitmodules_paths(root).await {
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let relative = relative.display().to_string();
+            if !relatives.contains(&relative) {
+                relatives.push(relative);
+            }
+        }
+        let real_root = real_path(root);
+        for relative in relatives {
+            let folder = crate::local_services::vcs::lexical_path(&root.join(&relative));
+            let named = crate::local_services::vcs::lexical_path(&identity.join(&relative));
+            if folder == root || !folder.starts_with(root) {
+                continue;
+            }
+            // One that was never initialized is an empty folder.
+            if budget.left == 0 || !folder.join(".git").exists() {
+                continue;
+            }
+            // A committed link on the way must not lead out of the repository.
+            let real = real_path(&folder);
+            if !real.starts_with(&real_root) || budget.visited.contains(&real) {
+                continue;
+            }
+            budget.visited.insert(real);
+            budget.left -= 1;
+            found.push(crate::workspace::CheckpointRepository {
+                cwd: folder.display().to_string(),
+                label: base_name(&folder),
+                repository_path: named.display().to_string(),
+            });
+            submodules_below(&folder, &named, budget, found).await;
+        }
+    })
 }
 
 /// `t3.json`'s `ignoreRepositories`, as paths under the project folder.
