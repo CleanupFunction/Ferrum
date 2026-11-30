@@ -63,6 +63,7 @@ pub(crate) mod antigravity_text;
 pub(crate) mod claude;
 mod claude_credits;
 mod claude_skills;
+pub(crate) use claude_skills::lenient_json;
 mod codex;
 mod cursor;
 mod cursor_skills;

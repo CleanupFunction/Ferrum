@@ -15,7 +15,7 @@
 //! `.code-workspace` folders, tracked folders added by hand and `t3.json` `worktreeLayout`
 //! commands are not covered yet.
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -120,50 +120,244 @@ fn ignored(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `discoverFolders`: the project folder's repositories, in the order it lists them.
-pub(crate) async fn discover(root: &Path) -> Vec<PathBuf> {
-    let submodules = submodule_paths(root).await;
-    let ignored = ignored(root);
-    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut found: Vec<PathBuf> = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut consider = |path: PathBuf, found: &mut Vec<PathBuf>| {
-        if submodules.contains(&path) || ignored.iter().any(|i| path.starts_with(i)) {
-            return;
+/// `PROJECT_TRACKED_FOLDERS_MAX`.
+const TRACKED_FOLDERS_MAX: usize = 128;
+/// What a folder name may hold (`ProjectTrackedFolder.name`).
+const FOLDER_NAME_MAX: usize = 128;
+
+/// `boundedName`: at most [`FOLDER_NAME_MAX`] UTF-16 units, trimmed.
+fn bounded_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut units = 0;
+    for c in name.trim_start().chars() {
+        units += c.len_utf16();
+        if units > FOLDER_NAME_MAX {
+            break;
         }
-        let Ok(real) = std::fs::canonicalize(&path) else {
-            return;
-        };
-        if real == real_root || !real.starts_with(&real_root) || !seen.insert(real) {
-            return;
+        out.push(c);
+    }
+    out.trim_end().to_owned()
+}
+
+fn base_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// `isWithinRoot`: `candidate` is `root` or lies below it.
+fn within_root(candidate: &Path, root: &Path) -> bool {
+    candidate.starts_with(root)
+}
+
+fn real_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// A folder a scan found (`WorkspaceScannedFolder`).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScannedFolder {
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) is_git_repository: bool,
+    pub(crate) source: &'static str,
+}
+
+/// `WorkspaceScanFoldersResult`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Scan {
+    pub(crate) workspace_root: String,
+    pub(crate) is_git_repository: bool,
+    pub(crate) code_workspace_file: Option<String>,
+    pub(crate) folders: Vec<ScannedFolder>,
+}
+
+/// `readCodeWorkspaceFolders`: the folders a `.code-workspace` file lists, or `None` when it
+/// cannot be read.
+fn code_workspace_folders(root: &Path, file: &str) -> Option<Vec<(PathBuf, String)>> {
+    let text = std::fs::read_to_string(root.join(file)).ok()?;
+    let document = crate::provider_status::lenient_json(&text)?;
+    if !document.is_object() {
+        return None;
+    }
+    let folders = &document["folders"];
+    if !folders.is_null() && !folders.is_array() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for folder in folders.as_array().into_iter().flatten() {
+        if !folder.is_object()
+            || !(folder["path"].is_null() || folder["path"].is_string())
+            || !(folder["name"].is_null() || folder["name"].is_string())
+        {
+            return None;
         }
-        found.push(path);
-    };
-    for child in sorted_children(root) {
-        let name = child
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if hidden_or_skipped(name) || !child.is_dir() {
+        let Some(path) = folder["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
             continue;
-        }
-        let git = child.join(".git");
-        if git.is_dir() {
-            consider(child, &mut found);
-        } else if !git.exists() {
-            // A plain folder: its own children are looked at once more.
-            for grandchild in sorted_children(&child) {
-                let name = grandchild
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                if !hidden_or_skipped(name) && grandchild.is_dir() && owns_history(&grandchild) {
-                    consider(grandchild, &mut found);
+        };
+        let resolved = crate::local_services::vcs::lexical_path(&root.join(path));
+        let named = bounded_name(folder["name"].as_str().unwrap_or_default().trim());
+        let name = if named.is_empty() {
+            bounded_name(&base_name(&resolved))
+        } else {
+            named
+        };
+        out.push((resolved, name));
+    }
+    Some(out)
+}
+
+/// `WorkspaceFolders.scan`: the repositories under `workspace_root` (a child with its own
+/// history, or one inside a plain child) and the folders its `.code-workspace` file lists, less
+/// submodules and the folder itself, at most `limit` of them.
+pub(crate) async fn scan(workspace_root: &str, limit: usize) -> Result<Scan, String> {
+    let expanded = crate::provider_status::expand_home(workspace_root.trim());
+    let root = crate::local_services::vcs::lexical_path(
+        &std::path::absolute(&expanded).unwrap_or_else(|_| PathBuf::from(&expanded)),
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&root)
+        .map_err(|_| format!("Could not read {}.", root.display()))?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let code_workspace_file = names
+        .iter()
+        .find(|name| name.ends_with(".code-workspace"))
+        .cloned();
+    let listed = code_workspace_file
+        .as_deref()
+        .and_then(|file| code_workspace_folders(&root, file));
+    let mut children: Vec<(PathBuf, String)> = Vec::new();
+    for name in names.iter().filter(|name| !hidden_or_skipped(name)) {
+        let folder = root.join(name);
+        if owns_history(&folder) {
+            children.push((folder, bounded_name(name)));
+        } else if !folder.join(".git").exists() {
+            for nested in sorted_children(&folder) {
+                let nested_name = base_name(&nested);
+                if !hidden_or_skipped(&nested_name) && owns_history(&nested) {
+                    children.push((nested, bounded_name(&nested_name)));
                 }
             }
         }
     }
-    found
+    let submodules = submodule_paths(&root).await;
+    let real_root = real_path(&root);
+    let mut seen = BTreeSet::new();
+    let mut folders = Vec::new();
+    let candidates = listed
+        .iter()
+        .flatten()
+        .map(|(path, name)| (path.clone(), name.clone(), "code-workspace"))
+        .chain(
+            children
+                .into_iter()
+                .map(|(path, name)| (path, name, "child")),
+        );
+    for (path, name, source) in candidates {
+        let real = real_path(&path);
+        // The scanned folder and its parents are never tracked, however a symlink names them.
+        if seen.contains(&real) || within_root(&real_root, &real) {
+            continue;
+        }
+        seen.insert(real);
+        if submodules.contains(&path) {
+            continue;
+        }
+        let is_git_repository = path.join(".git").exists();
+        if !is_git_repository && !path.exists() {
+            continue;
+        }
+        folders.push(ScannedFolder {
+            path: path.display().to_string(),
+            name,
+            is_git_repository,
+            source,
+        });
+    }
+    folders.truncate(limit);
+    Ok(Scan {
+        workspace_root: root.display().to_string(),
+        is_git_repository: root.join(".git").exists(),
+        code_workspace_file: listed
+            .and(code_workspace_file)
+            .map(|file| root.join(file).display().to_string()),
+        folders,
+    })
+}
+
+/// `discoverFolders`: the repositories inside a project folder, as a scan finds them, less
+/// those its `t3.json` leaves out, each with its name.
+pub(crate) async fn discover_named(root: &Path) -> Vec<(PathBuf, String)> {
+    let ignored = ignored(root);
+    // Everything the scan could find would be dropped.
+    if ignored.iter().any(|entry| within_root(root, entry)) {
+        return Vec::new();
+    }
+    let Ok(scan) = scan(&root.display().to_string(), usize::MAX).await else {
+        return Vec::new();
+    };
+    let real_root = real_path(Path::new(&scan.workspace_root));
+    scan.folders
+        .into_iter()
+        .filter(|folder| folder.is_git_repository)
+        .map(|folder| (PathBuf::from(folder.path), folder.name))
+        .filter(|(path, _)| !ignored.iter().any(|entry| within_root(path, entry)))
+        .filter(|(path, _)| {
+            let real = real_path(path);
+            owns_history(path) && real != real_root && within_root(&real, &real_root)
+        })
+        .collect()
+}
+
+/// The repositories' paths [`discover_named`] finds.
+pub(crate) async fn discover(root: &Path) -> Vec<PathBuf> {
+    discover_named(root)
+        .await
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// `projectFolders`, classified (`WorkspaceFolders.list`): the repositories found inside the
+/// project folder now, then the folders someone added (`trackedFolders`).
+pub(crate) async fn list(root: &Path, tracked: &[Value]) -> Vec<Value> {
+    let discovered = discover_named(root).await;
+    let found: BTreeSet<String> = discovered
+        .iter()
+        .map(|(path, _)| path.display().to_string())
+        .collect();
+    let added: Vec<&Value> = tracked
+        .iter()
+        .filter(|folder| folder["discovered"] != true)
+        .filter(|folder| !found.contains(folder["path"].as_str().unwrap_or_default()))
+        .take(TRACKED_FOLDERS_MAX)
+        .collect();
+    let room = TRACKED_FOLDERS_MAX - added.len();
+    let mut folders: Vec<Value> = discovered
+        .into_iter()
+        .take(room)
+        .map(|(path, name)| json!({"path": path.display().to_string(), "name": name, "discovered": true}))
+        .collect();
+    folders.extend(added.into_iter().cloned());
+    for folder in &mut folders {
+        let path = PathBuf::from(folder["path"].as_str().unwrap_or_default());
+        folder["state"] = json!(if path.join(".git").exists() {
+            "git"
+        } else if path.exists() {
+            "plain"
+        } else {
+            "missing"
+        });
+    }
+    folders
 }
 
 async fn git_ok(cwd: &Path, args: &[&str]) -> Option<String> {
