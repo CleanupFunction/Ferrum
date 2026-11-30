@@ -4,6 +4,8 @@ client:
 
 - the bounded snapshot of `orchestration.subscribeThread`, with the web client's options;
 - the bounded snapshot of `GET /api/orchestration/threads/:id/bounded`;
+- the projection `orchestration.getThreadProjection` answers, which the reference bounds the same
+  way (without a user-turn limit);
 - the older pages of `GET /api/orchestration/threads/:id/history`.
 
 Pages are read the way the client reads them: older pages until no history is left, and a jump
@@ -12,6 +14,9 @@ to an older entry (`throughEntryId`), first with `view=conversation` and then wi
 Each server runs on its own fresh home with the same steps. A thread gets 34 user turns, each sent
 once the one before it has settled. No provider CLI is on PATH, so each turn is the user's message
 and the error its failed run records.
+
+The snapshots are compared again from a server started anew on each home, which reads the thread
+back from the database.
 
 The answers are compared by row (item id, position and type), by decoded cursor with the snapshot
 sequence masked, and by the ids of each kind of record the snapshot keeps. The client's compact
@@ -71,6 +76,37 @@ def subscribe(url, cookie, options):
                 raise AssertionError(f"subscribeThread ended: {frame}")
 
 
+def projection(url, cookie):
+    """What `orchestration.getThreadProjection` answers: the reference bounds it to the newest
+    window of rows (`getThreadSnapshotWindow` without a user-turn limit, then
+    `buildBoundedThreadProjection`)."""
+    with connect(url.replace("http", "ws", 1) + "/ws?orchestrationProtocol=2", additional_headers={"Cookie": cookie},
+                 proxy=None, compression=None, max_size=None) as ws:
+        ws.send(encode({"_tag": "Request", "id": "read", "tag": "orchestration.getThreadProjection",
+                        "payload": {"threadId": THREAD}, "headers": []}).decode())
+        while True:
+            frame = json.loads(recv_frame(ws, timeout=30))
+            if frame.get("_tag") == "Exit" and frame.get("requestId") == "read":
+                assert frame["exit"]["_tag"] == "Success", frame
+                return {"projection": frame["exit"]["value"]}
+
+
+def snapshots(url, cookie, record, prefix=""):
+    """The thread's snapshots: subscribeThread's, getThreadProjection's and /bounded."""
+    for name, options in (("client options", CLIENT_OPTIONS), ("bounded only", {"acceptBoundedSnapshot": True})):
+        for key, value in snapshot_summary(subscribe(url, cookie, options)).items():
+            record[f"{prefix}subscribeThread ({name}): {key}"] = value
+    for key, value in snapshot_summary(projection(url, cookie)).items():
+        if key in ("window", "turn items", *RECORDS):
+            record[f"{prefix}getThreadProjection: {key}"] = value
+    status, bounded = owner_get(url, cookie, "bounded",
+                                {"compactTurnItems": "1", "dedupeBodies": "1", "deferWork": "1"})
+    assert status == 200, (status, bounded)
+    for key, value in snapshot_summary(bounded).items():
+        record[f"{prefix}/bounded: {key}"] = value
+    return bounded
+
+
 def owner_get(url, cookie, path, query):
     status, _, body = http(url, "GET", f"/api/orchestration/threads/{quote(THREAD)}/{path}?{urlencode(query)}", None,
                            {"Cookie": cookie, "x-t3-orchestration-protocol": "2"})
@@ -97,15 +133,7 @@ def run(command, home):
         workspace = home.parent / "workspace"
         workspace.mkdir()
         seed(url, cookie, workspace)
-
-        for name, options in (("client options", CLIENT_OPTIONS), ("bounded only", {"acceptBoundedSnapshot": True})):
-            for key, value in snapshot_summary(subscribe(url, cookie, options)).items():
-                record[f"subscribeThread ({name}): {key}"] = value
-        status, bounded = owner_get(url, cookie, "bounded",
-                                    {"compactTurnItems": "1", "dedupeBodies": "1", "deferWork": "1"})
-        assert status == 200, (status, bounded)
-        for key, value in snapshot_summary(bounded).items():
-            record[f"/bounded: {key}"] = value
+        bounded = snapshots(url, cookie, record)
 
         # Older pages, as the client reads them with deferred work, until no history is left.
         first = bounded["historyCursor"]
@@ -125,6 +153,12 @@ def run(command, home):
                     *owner_get(url, cookie, "history", query))
         record["/history: an unreadable cursor"] = page_summary(*owner_get(url, cookie, "history", {"cursor": "x"}))
         record["/history: no cursor"] = owner_get(url, cookie, "history", {})[0]
+    # The same thread read back from the database by a server started again on the home, which
+    # holds none of it in memory: the snapshots a client opening it, or an agent reading it, gets.
+    with ExitStack() as stack:
+        url, cookie = managed_server(stack, shlex.split(command), home, secrets.token_urlsafe(32),
+                                     secrets.token_bytes(32))
+        snapshots(url, cookie, record, "after a restart: ")
     return record
 
 

@@ -628,15 +628,24 @@ fn active(value: &Value, statuses: &[&str]) -> bool {
 ///   as its turn items with the pending request cards;
 /// - the runs, attempts, nodes, subagents and provider sessions of those rows, and the live ones.
 fn snapshot_read(projection: &Value) -> Value {
+    snapshot_read_with(projection, PAGE_POLICY.max_user_turns)
+}
+
+/// [`snapshot_read`] with `user_turn_limit` user turns (`userTurnLimit`), or, without one, only
+/// the newest 77 rows: no user turn bounds the window or widens it to a whole turn, as
+/// `getThreadSnapshotWindow` reads for `orchestration.getThreadProjection`.
+fn snapshot_read_with(projection: &Value, user_turn_limit: Option<usize>) -> Value {
     let rows = array(projection, "visibleTurnItems");
-    let limit = PAGE_POLICY.max_user_turns.unwrap_or(0) + 2;
+    let limit = user_turn_limit.unwrap_or(0) + 2;
     let items: Vec<&Value> = rows.iter().map(item).collect();
     let starts = turn_starts(&items);
     let user_turns: Vec<usize> = (0..rows.len())
         .filter(|&i| starts[i] && item(&rows[i])["createdBy"] == "user")
         .collect();
     let anchors: Vec<usize> = (0..rows.len()).filter(|&i| starts[i]).collect();
-    let boundary = if user_turns.len() >= limit {
+    let boundary = if user_turn_limit.is_none() {
+        0
+    } else if user_turns.len() >= limit {
         user_turns[user_turns.len() - limit]
     } else if anchors.len() >= MAX_RAW_TURNS + 2 {
         anchors[anchors.len() - (MAX_RAW_TURNS + 2)]
@@ -645,6 +654,7 @@ fn snapshot_read(projection: &Value) -> Value {
     };
     let newest_turn_rows = user_turns
         .last()
+        .filter(|_| user_turn_limit.is_some())
         .map(|&latest| rows.len() - latest.max(boundary));
     let row_limit = match newest_turn_rows {
         Some(n) if (1..=PAGE_POLICY.max_turn_items).contains(&n) => TURN_SNAPSHOT_ROW_LIMIT,
@@ -809,6 +819,33 @@ fn snapshot_read(projection: &Value) -> Value {
 /// `buildBoundedThreadProjection`), with the cursor to the turns before it and whether there are any.
 pub(crate) fn bounded_snapshot(projection: &Value, seq: u64) -> (Value, Option<String>, bool) {
     bounded_projection(&snapshot_read(projection), seq)
+}
+
+/// What `orchestration.getThreadProjection` answers: the newest window of rows with no user-turn
+/// limit (`getThreadSnapshotWindow` with only `rowLimit`), bounded as a snapshot is
+/// (`buildBoundedThreadProjection`), so a client that reads a long thread this way gets its
+/// newest page, not the whole thread.
+pub(crate) fn bounded_read(projection: &Value, seq: u64) -> Value {
+    let mut read = snapshot_read_with(projection, None);
+    // In the order the window's queries read them (no stream snapshot reorders these): attempts
+    // by run id then ordinal, nodes by id (their cohort's order), subagents by start, then id.
+    let text = |value: &Value, key: &str| value[key].as_str().unwrap_or_default().to_owned();
+    if let Some(attempts) = read["attempts"].as_array_mut() {
+        attempts.sort_by_key(|a| {
+            (
+                text(a, "runId"),
+                a["attemptOrdinal"].as_u64().unwrap_or(0),
+                text(a, "id"),
+            )
+        });
+    }
+    if let Some(nodes) = read["nodes"].as_array_mut() {
+        nodes.sort_by_key(|n| text(n, "id"));
+    }
+    if let Some(subagents) = read["subagents"].as_array_mut() {
+        subagents.sort_by_key(|s| (text(s, "startedAt"), text(s, "id")));
+    }
+    bounded_projection(&read, seq).0
 }
 
 #[cfg(test)]
