@@ -595,7 +595,7 @@ async fn checkout(cwd: &str, name: &str) -> Reply {
     Ok(json!({"refName":branch(cwd).await}))
 }
 
-pub(super) fn lexical_path(path: &Path) -> std::path::PathBuf {
+pub(crate) fn lexical_path(path: &Path) -> std::path::PathBuf {
     let mut resolved = std::path::PathBuf::new();
     for component in path.components() {
         if component == std::path::Component::ParentDir {
