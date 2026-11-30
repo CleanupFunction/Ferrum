@@ -291,18 +291,26 @@ fn allocate_root(
 /// `linkFolder`: `destination` holds a link to each entry of `source` but `.git` and the
 /// tracked repositories (a selected one becomes a worktree there; an unselected one is left
 /// out); a folder that leads to a tracked repository is made, and looked into.
-fn link_folder(source: &Path, destination: &Path, tracked: &[PathBuf]) -> std::io::Result<()> {
+fn link_folder(
+    source: &Path,
+    destination: &Path,
+    tracked: &[PathBuf],
+    skip: Option<&std::ffi::OsStr>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(destination)?;
     for entry in sorted_children(source) {
         let Some(name) = entry.file_name() else {
             continue;
         };
-        if name == ".git" || tracked.iter().any(|t| t == &entry) {
+        if name == ".git" || Some(name) == skip || tracked.iter().any(|t| t == &entry) {
             continue;
         }
         let target = destination.join(name);
+        if target.exists() || target.is_symlink() {
+            continue;
+        }
         if tracked.iter().any(|t| t.starts_with(&entry)) {
-            link_folder(&entry, &target, tracked)?;
+            link_folder(&entry, &target, tracked, None)?;
         } else {
             #[cfg(unix)]
             std::os::unix::fs::symlink(&entry, &target)?;
@@ -498,7 +506,7 @@ pub(crate) async fn create(
                 format!("Could not create the project worktree: {detail}")
             })?;
         } else {
-            link_folder(&plan.project_root, &root, &plan.tracked)
+            link_folder(&plan.project_root, &root, &plan.tracked, None)
                 .map_err(|e| format!("Could not link the project folder: {e}"))?;
         }
         for repository in &plan.selected {
@@ -549,6 +557,207 @@ pub(crate) async fn create(
         return Err(error);
     }
     Ok((folder, branch))
+}
+
+/// `occupied`: something other than an empty folder is at `target`.
+fn occupied(target: &Path) -> bool {
+    if !target.exists() {
+        return false;
+    }
+    !target.is_dir()
+        || std::fs::read_dir(target).map_or(true, |mut entries| entries.next().is_some())
+}
+
+/// `isSubmodule`: the nearest repository above `folder` lists it in its `.gitmodules`.
+async fn is_submodule(folder: &Path) -> bool {
+    let mut owner = folder.parent();
+    while let Some(candidate) = owner {
+        if is_repository(candidate) {
+            return submodule_paths(candidate).await.contains(folder);
+        }
+        owner = candidate.parent();
+    }
+    false
+}
+
+/// `openLinkedPath`: makes room for a worktree at `relative` inside a linked folder: a link on
+/// the way becomes a real folder linking its other entries. False when a link there leads
+/// elsewhere.
+fn open_linked_path(source: &Path, target: &Path, relative: &Path) -> std::io::Result<bool> {
+    let segments: Vec<_> = relative.components().map(|c| c.as_os_str()).collect();
+    let (mut source, mut target) = (source.to_path_buf(), target.to_path_buf());
+    for (index, segment) in segments.iter().enumerate() {
+        source.push(segment);
+        target.push(segment);
+        let last = index == segments.len() - 1;
+        if let Ok(link) = std::fs::read_link(&target) {
+            let resolved = target.parent().map_or(link.clone(), |dir| dir.join(&link));
+            if crate::local_services::vcs::lexical_path(&resolved) != source {
+                return Ok(false);
+            }
+            std::fs::remove_file(&target)?;
+            if !last {
+                link_folder(&source, &target, &[], Some(segments[index + 1]))?;
+            }
+        } else if !last {
+            std::fs::create_dir_all(&target)?;
+        }
+    }
+    Ok(true)
+}
+
+/// `TaskFolders.addRepository`: a worktree of one more of the project's repositories in the
+/// thread's task folder, on its branch (checked out when the repository has it already).
+/// `worktree` and `branch` are the thread's; `project_root` its project's folder.
+pub(crate) async fn add_repository(
+    data_dir: &Path,
+    worktree: Option<&str>,
+    branch: Option<&str>,
+    project_root: Option<&str>,
+    requested: &str,
+    from_origin: bool,
+) -> Result<TaskFolder, String> {
+    let (Some(worktree), Some(recorded_branch)) = (worktree, branch) else {
+        return Err("This thread does not work in a worktree.".into());
+    };
+    let Some(folder) = find_containing(data_dir, worktree) else {
+        return Err(format!("\"{worktree}\" is not inside a task folder."));
+    };
+    // The thread's record lags a rename of its branch, so a checkout says which one it is.
+    let checked_out = if folder.project_is_worktree {
+        Some(folder.project_path.clone())
+    } else {
+        folder.repositories.first().map(|r| r.worktree_path.clone())
+    };
+    let mut branch = recorded_branch.to_owned();
+    if let Some(checked_out) = checked_out {
+        if let Some(current) = git_ok(
+            Path::new(&checked_out),
+            &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        )
+        .await
+        {
+            branch = current;
+        }
+    }
+    let project_root = PathBuf::from(project_root.unwrap_or(&folder.project_root));
+    let repository = crate::local_services::vcs::lexical_path(
+        &std::path::absolute(requested).unwrap_or_else(|_| PathBuf::from(requested)),
+    );
+    if !discover(&project_root).await.contains(&repository) {
+        return Err(format!(
+            "\"{requested}\" is not a tracked folder of the project."
+        ));
+    }
+    let name = repository
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !is_repository(&repository) {
+        return Err(format!("\"{requested}\" is not a Git repository."));
+    }
+    if is_submodule(&repository).await {
+        return Err(format!(
+            "{name} is a submodule, so it comes with its repository."
+        ));
+    }
+    let repository_path = repository.display().to_string();
+    if folder
+        .repositories
+        .iter()
+        .any(|r| r.repository_path == repository_path)
+    {
+        return Err(format!("{name} already has a worktree in this thread."));
+    }
+    let anchor = Path::new(&folder.anchor);
+    let Ok(relative) = repository.strip_prefix(anchor) else {
+        return Err(format!("{name} lies outside the folders this thread's worktree was laid out for. Start a new worktree thread to include it."));
+    };
+    let worktree_path = Path::new(&folder.root).join(relative);
+    let project = Path::new(&folder.project_root);
+    let inside_linked_project =
+        !folder.project_is_worktree && repository.starts_with(project) && repository != project;
+    let was_linked = inside_linked_project && worktree_path.is_symlink();
+    let opened = if inside_linked_project {
+        open_linked_path(
+            project,
+            Path::new(&folder.project_path),
+            repository.strip_prefix(project).unwrap_or(relative),
+        )
+        .map_err(|e| format!("Could not prepare the folder: {e}"))?
+    } else {
+        true
+    };
+    if !opened || occupied(&worktree_path) {
+        return Err(format!(
+            "{} already holds files, so no worktree can go there.",
+            worktree_path.display()
+        ));
+    }
+    // The link the worktree took the place of comes back when the worktree does not stay.
+    let relink = || {
+        if was_linked {
+            let _ = std::fs::remove_dir(&worktree_path);
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&repository, &worktree_path);
+        }
+    };
+    let existing = has_commit(&repository, &format!("refs/heads/{branch}")).await;
+    let target = worktree_path.display().to_string();
+    let created = async {
+        if let Some(dir) = worktree_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        if existing {
+            // The thread's branch is already there, so it is checked out, not started again.
+            crate::local_services::vcs::create_worktree_at(
+                &repository_path,
+                &branch,
+                "",
+                "",
+                &target,
+                None,
+            )
+            .await
+        } else {
+            let (start, base) = repository_start(&repository, "HEAD", from_origin).await;
+            crate::local_services::vcs::create_worktree_at(
+                &repository_path,
+                &start,
+                &branch,
+                &base,
+                &target,
+                None,
+            )
+            .await
+        }
+        .map_err(|error| {
+            error["detail"]
+                .as_str()
+                .or(error["message"].as_str())
+                .unwrap_or("git worktree add failed")
+                .to_owned()
+        })
+    }
+    .await;
+    if let Err(detail) = created {
+        relink();
+        return Err(format!("Could not create the {name} worktree: {detail}"));
+    }
+    let mut updated = folder.clone();
+    updated.repositories.push(Repository {
+        repository_path: repository_path.clone(),
+        worktree_path: target.clone(),
+        name,
+    });
+    if let Err(error) = put(data_dir, &updated) {
+        let mut removal = Removal::default();
+        let delete = (!existing).then_some(branch.as_str());
+        remove_checkout(&repository_path, &target, true, delete, &mut removal).await;
+        relink();
+        return Err(format!("Could not record the task folder: {error}"));
+    }
+    Ok(updated)
 }
 
 /// What a removal took away, and what it kept with the reason (`TaskFolderRemoval`).

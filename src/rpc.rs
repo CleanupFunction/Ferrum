@@ -732,6 +732,48 @@ fn refresh_vcs_after(state: &AppState, method: &str, params: &Value) {
     }
 }
 
+/// `workspace.addTaskFolderRepository`: one more of the project's repositories in the
+/// thread's task folder. Failures are `TaskFolderError`s (`add-repository`).
+async fn add_task_folder_repository(state: &AppState, params: &Value) -> Reply {
+    let thread_id = params["threadId"].as_str().unwrap_or_default();
+    let (row, project_id) = {
+        let store = state.store.read().await;
+        match store.threads.get(thread_id) {
+            Some(thread) => (thread.row.clone(), thread.project_id.clone()),
+            None => (Value::Null, String::new()),
+        }
+    };
+    let project_root = {
+        let store = state.store.read().await;
+        store.projects.get(&project_id).map(|p| p.path.clone())
+    };
+    let settings = state.settings.internal().unwrap_or_default();
+    let from_origin = crate::title_generation::project_setting(
+        &settings,
+        &project_id,
+        "newWorktreesStartFromOrigin",
+    )
+    .as_bool()
+    .unwrap_or(true);
+    let added = crate::task_folders::add_repository(
+        &state.local.data_dir,
+        row["worktreePath"].as_str().filter(|p| !p.is_empty()),
+        row["branch"].as_str().filter(|b| !b.is_empty()),
+        project_root.as_deref(),
+        params["repositoryPath"].as_str().unwrap_or_default(),
+        from_origin,
+    )
+    .await;
+    match added {
+        Ok(folder) => Reply::Success(json!(folder)),
+        Err(detail) => Reply::Failure(json!({"_tag": "Fail", "error": {
+            "_tag": "TaskFolderError",
+            "operation": "add-repository",
+            "detail": detail,
+        }})),
+    }
+}
+
 /// `vcs.removeWorktree` of a task folder (its root or its project folder): `None` for any
 /// other path, which Git removes as a single worktree.
 async fn remove_task_folder(state: &AppState, params: &Value) -> Option<Reply> {
@@ -1724,6 +1766,9 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         if let Some(reply) = remove_task_folder(state, params).await {
             return reply;
         }
+    }
+    if method == "workspace.addTaskFolderRepository" {
+        return add_task_folder_repository(state, params).await;
     }
     // The task folder a worktree belongs to: the recorded one whose root is the path or holds it.
     if method == "workspace.taskFolder" {

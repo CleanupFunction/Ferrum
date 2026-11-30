@@ -51,7 +51,6 @@ const NOT_YET_SERVED: &[&str] = &[
     "server.getProviderRuntimeModeLimits",
     "workspace.listFolders",
     "workspace.scanFolders",
-    "workspace.addTaskFolderRepository",
     "workflows.getDefinition",
     "workflows.saveDefinition",
     "workflows.deleteDefinition",

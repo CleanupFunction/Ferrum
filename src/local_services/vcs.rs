@@ -912,7 +912,8 @@ impl VcsService {
 
 /// A worktree of the repository at `cwd` made at `path`, on a new branch `branch` started at
 /// `start` (a task folder's repository, as the reference's `TaskFolders` makes it with its Git
-/// driver), recording `base` as the branch's base.
+/// driver), recording `base` as the branch's base. An empty `branch` checks out the branch
+/// `start` as it is.
 pub(crate) async fn create_worktree_at(
     cwd: &str,
     start: &str,
@@ -922,7 +923,11 @@ pub(crate) async fn create_worktree_at(
     submodules: Option<&str>,
 ) -> Result<(), Value> {
     safe_ref(cwd, "createWorktree", start)?;
-    safe_ref(cwd, "createWorktree", branch)?;
+    // No new branch: `start` is a branch, checked out as it is.
+    let new = (!branch.is_empty()).then_some(branch);
+    if let Some(branch) = new {
+        safe_ref(cwd, "createWorktree", branch)?;
+    }
     let common = checked(
         cwd,
         "createWorktree",
@@ -931,8 +936,10 @@ pub(crate) async fn create_worktree_at(
     )
     .await?;
     let common = std::fs::canonicalize(&common).unwrap_or_else(|_| common.into());
-    worktree::create(cwd, start, Some(branch), path, &common, submodules).await?;
-    record_worktree_base(cwd, branch, base).await;
+    worktree::create(cwd, start, new, path, &common, submodules).await?;
+    if let Some(branch) = new.filter(|_| !base.is_empty()) {
+        record_worktree_base(cwd, branch, base).await;
+    }
     Ok(())
 }
 
