@@ -1631,8 +1631,10 @@ impl<'a> Attempt<'a> {
     }
 
     /// Write the steer message `message_id` to the CLI as the reference's
-    /// steerTurn does: a user message with priority `now` and a uuid Claude
-    /// echoes once it takes it. Until then the steer is pending.
+    /// steerTurn does: a user message with priority `next` and a uuid Claude
+    /// echoes once it takes it. Until then the steer is pending. (`now` would
+    /// make Claude Code cancel the tool calls in flight and report them as a
+    /// user refusal; `next` lets them finish.)
     async fn steer(&mut self, message_id: &str, text: &str) {
         let uuid = uuid::Uuid::new_v4().to_string();
         self.steers.insert(uuid.clone(), message_id.to_owned());
@@ -1646,7 +1648,7 @@ impl<'a> Attempt<'a> {
             "type": "user",
             "message": {"role": "user", "content": text},
             "parent_tool_use_id": null,
-            "priority": "now",
+            "priority": "next",
             "uuid": uuid,
         });
         let written = self.cli.write(&message).await.is_ok();
