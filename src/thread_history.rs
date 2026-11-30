@@ -678,12 +678,12 @@ fn snapshot_read_with(projection: &Value, user_turn_limit: Option<usize>) -> Val
     }
     kept.sort_unstable();
     kept.dedup();
-    let mut visible: Vec<Value> = kept.iter().map(|&i| rows[i].clone()).collect();
-    renumber(&mut visible);
-    let mut turn_items: Vec<Value> = kept.iter().map(|&i| items[i].clone()).collect();
     // Pending requests outlive their turn's window; clients read their prompt from the card.
     let pending = pending_request_ids(projection);
-    let in_read: HashSet<&str> = turn_items.iter().filter_map(|i| i["id"].as_str()).collect();
+    let in_read: HashSet<&str> = kept
+        .iter()
+        .filter_map(|&i| items[i]["id"].as_str())
+        .collect();
     let cards: Vec<Value> = array(projection, "turnItems")
         .iter()
         .filter(|i| {
@@ -700,15 +700,30 @@ fn snapshot_read_with(projection: &Value, user_turn_limit: Option<usize>) -> Val
         .filter(|i| i["id"].as_str().is_some_and(|id| !in_read.contains(id)))
         .cloned()
         .collect();
+    read_of(
+        projection,
+        kept.iter().map(|&i| rows[i].clone()).collect(),
+        cards,
+    )
+}
+
+/// The read of a window: `projection` with `rows`, the window's timeline rows in order, as its
+/// timeline renumbered from 0, those rows' items and `cards` (pending request cards outside them)
+/// as its turn items, and of its runs, attempts, nodes and subagents those the rows name and the
+/// live ones. `projection` needs only the nodes those name and their ancestors, and the live ones.
+fn read_of(projection: &Value, mut rows: Vec<Value>, cards: Vec<Value>) -> Value {
+    renumber(&mut rows);
+    let items: Vec<&Value> = rows.iter().map(item).collect();
+    let mut turn_items: Vec<Value> = items.iter().map(|&i| i.clone()).collect();
     turn_items.extend(cards);
     turn_items.sort_by(|a, b| {
         (a["ordinal"].as_u64(), a["id"].as_str()).cmp(&(b["ordinal"].as_u64(), b["id"].as_str()))
     });
 
     // The cohort: what the read rows name, and what is live.
-    let cohort_runs: HashSet<String> = kept
+    let cohort_runs: HashSet<String> = items
         .iter()
-        .filter_map(|&i| items[i]["runId"].as_str().map(str::to_owned))
+        .filter_map(|i| i["runId"].as_str().map(str::to_owned))
         .collect();
     let runs = array(projection, "runs");
     let latest_run = runs
@@ -739,8 +754,8 @@ fn snapshot_read_with(projection: &Value, user_turn_limit: Option<usize>) -> Val
             node_ids.insert(id.to_owned());
         }
     };
-    for &i in &kept {
-        add(items[i]["nodeId"].as_str());
+    for i in &items {
+        add(i["nodeId"].as_str());
     }
     for node in array(projection, "nodes") {
         if active(node, &live) {
@@ -813,7 +828,7 @@ fn snapshot_read_with(projection: &Value, user_turn_limit: Option<usize>) -> Val
         ("nodes", json!(nodes)),
         ("subagents", json!(subagents)),
         ("turnItems", json!(turn_items)),
-        ("visibleTurnItems", json!(visible)),
+        ("visibleTurnItems", json!(rows)),
     ]);
     let mut read = Map::new();
     for (key, value) in projection.as_object().into_iter().flatten() {
@@ -845,27 +860,75 @@ pub(crate) enum Window {
     Read,
 }
 
-/// The turn items and nodes `window` keeps of `projection`, a wire projection
-/// (`thread_projection::wire_projection_of`). Only their fields that choose a window are read, so
-/// the projection's other turn items and nodes may be outlines with only those
-/// (`statev2::read::thread_window`); the window is then built from the records with these ids
-/// read whole.
-pub(crate) fn window_ids(
+/// Where the database starts `window` (`getThreadSnapshotWindow`'s anchors), from `inputs`, the
+/// thread's timeline rows' items that can start a turn (user messages and notifications) in order:
+/// the item the window starts at (`None`: the timeline's first row) and the newest user turn's
+/// item, whose rows decide the row limit ([`window_row_limit`]). Only these items start turns
+/// ([`turn_starts`]), so they choose the same boundary as the whole timeline.
+pub(crate) fn window_anchors(inputs: &[Value], window: Window) -> (Option<&Value>, Option<&Value>) {
+    let Window::Snapshot = window else {
+        return (None, None);
+    };
+    let limit = PAGE_POLICY.max_user_turns.unwrap_or(0) + 2;
+    let items: Vec<&Value> = inputs.iter().collect();
+    let starts = turn_starts(&items);
+    let user_turns: Vec<usize> = (0..items.len())
+        .filter(|&i| starts[i] && items[i]["createdBy"] == "user")
+        .collect();
+    let anchors: Vec<usize> = (0..items.len()).filter(|&i| starts[i]).collect();
+    let boundary = if user_turns.len() >= limit {
+        Some(user_turns[user_turns.len() - limit])
+    } else if anchors.len() >= MAX_RAW_TURNS + 2 {
+        Some(anchors[anchors.len() - (MAX_RAW_TURNS + 2)])
+    } else {
+        None
+    };
+    (
+        boundary.map(|i| items[i]),
+        user_turns.last().map(|&i| items[i]),
+    )
+}
+
+/// How many rows a window keeps, given how many rows the newest user turn has from where the
+/// window starts on (`None` without a user turn or a user-turn limit).
+pub(crate) fn window_row_limit(newest_turn_rows: Option<usize>) -> usize {
+    match newest_turn_rows {
+        Some(n) if (1..=PAGE_POLICY.max_turn_items).contains(&n) => TURN_SNAPSHOT_ROW_LIMIT,
+        _ => SNAPSHOT_ROW_LIMIT,
+    }
+}
+
+/// More rows than this in the newest user turn need not be counted ([`window_row_limit`]).
+pub(crate) const MAX_TURN_ROWS_COUNTED: usize = PAGE_POLICY.max_turn_items + 1;
+
+/// The read of a window the database chose (`statev2::read::thread_window`): `projection` holds
+/// only that window's rows as its timeline, and their items and the pending request cards outside
+/// them as its turn items.
+fn window_read(projection: &Value) -> Value {
+    let rows = array(projection, "visibleTurnItems").to_vec();
+    let in_rows: HashSet<&str> = rows
+        .iter()
+        .filter_map(|row| item(row)["id"].as_str())
+        .collect();
+    let cards = array(projection, "turnItems")
+        .iter()
+        .filter(|i| i["id"].as_str().is_some_and(|id| !in_rows.contains(id)))
+        .cloned()
+        .collect();
+    read_of(projection, rows, cards)
+}
+
+/// [`bounded_snapshot`] of a window the database chose ([`window_read`]).
+pub(crate) fn bounded_snapshot_of_window(
     projection: &Value,
-    window: Window,
-) -> crate::stored_projection::WindowIds {
-    let limit = match window {
-        Window::Snapshot => PAGE_POLICY.max_user_turns,
-        Window::Read => None,
-    };
-    let read = snapshot_read_with(projection, limit);
-    let ids = |key: &str| {
-        array(&read, key)
-            .iter()
-            .filter_map(|record| record["id"].as_str().map(str::to_owned))
-            .collect()
-    };
-    (ids("turnItems"), ids("nodes"))
+    seq: u64,
+) -> (Value, Option<String>, bool) {
+    bounded_projection(&window_read(projection), seq)
+}
+
+/// [`bounded_read`] of a window the database chose ([`window_read`]).
+pub(crate) fn bounded_read_of_window(projection: &Value, seq: u64) -> Value {
+    bounded_read_from(window_read(projection), seq)
 }
 
 /// A bounded snapshot's projection (`getThreadSnapshotWindow`, then
@@ -879,7 +942,10 @@ pub(crate) fn bounded_snapshot(projection: &Value, seq: u64) -> (Value, Option<S
 /// (`buildBoundedThreadProjection`), so a client that reads a long thread this way gets its
 /// newest page, not the whole thread.
 pub(crate) fn bounded_read(projection: &Value, seq: u64) -> Value {
-    let mut read = snapshot_read_with(projection, None);
+    bounded_read_from(snapshot_read_with(projection, None), seq)
+}
+
+fn bounded_read_from(mut read: Value, seq: u64) -> Value {
     // In the order the window's queries read them (no stream snapshot reorders these): attempts
     // by run id then ordinal, nodes by id (their cohort's order), subagents by start, then id.
     let text = |value: &Value, key: &str| value[key].as_str().unwrap_or_default().to_owned();

@@ -1401,14 +1401,17 @@ impl Thread {
     /// client sent as the reference's ThreadStream shapes it. A bounded snapshot holds only the
     /// newest window of the timeline and a cursor to the turns before it.
     pub(crate) fn stream_snapshot(&self, sequence: u64, options: &Value) -> Value {
-        self.stream_snapshot_of(self.projection(), sequence, options)
+        self.stream_snapshot_of(self.projection(), false, sequence, options)
     }
 
     /// [`Thread::stream_snapshot`] from `projection`, this thread's
-    /// [`Thread::projection`], which the caller already built.
+    /// [`Thread::projection`], which the caller already built, or with
+    /// `windowed`, only its bounded snapshot's window, which the database chose
+    /// (`ControlState::detached_projection`).
     pub(crate) fn stream_snapshot_of(
         &self,
         projection: Value,
+        windowed: bool,
         sequence: u64,
         options: &Value,
     ) -> Value {
@@ -1433,8 +1436,11 @@ impl Thread {
             .max();
         // Only the newest window of the timeline, with a cursor to the turns before it, as the
         // reference's getThreadSnapshotWindow and buildBoundedThreadProjection give it.
-        let (bounded, history_cursor, has_more_history) =
-            crate::thread_history::bounded_snapshot(&projection, sequence);
+        let (bounded, history_cursor, has_more_history) = if windowed {
+            crate::thread_history::bounded_snapshot_of_window(&projection, sequence)
+        } else {
+            crate::thread_history::bounded_snapshot(&projection, sequence)
+        };
         projection = bounded;
         if options["acceptDedupedBodies"] == true {
             dedupe_bodies(&mut projection);
@@ -1682,6 +1688,25 @@ pub(crate) fn wire_projection(thread_id: &str, stored: &Value) -> Value {
 /// become the projection, not copied into it.
 pub(crate) fn wire_projection_of(thread_id: &str, stored: Value) -> Value {
     stored_projection_owned(thread_id, stored, true, None)
+}
+
+/// [`wire_projection_of`] of a window the database chose (`statev2::read::thread_window`): its
+/// timeline is the window's rows, and its turn items those rows' and the pending request cards
+/// outside them.
+pub(crate) fn wire_window_of(
+    thread_id: &str,
+    records: crate::stored_projection::WindowRecords,
+) -> Value {
+    let mut projection = stored_projection_owned(
+        thread_id,
+        records.projection,
+        true,
+        Some(&records.message_ordinals),
+    );
+    if let Some(items) = projection["turnItems"].as_array_mut() {
+        items.extend(records.cards.iter().map(crate::wire_items::wire_item));
+    }
+    projection
 }
 
 fn stored_projection(

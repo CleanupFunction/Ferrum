@@ -493,19 +493,9 @@ impl crate::stored_projection::Hydrate for Reader {
     fn read_window(
         &self,
         thread_id: &str,
-        pick: &dyn Fn(&serde_json::Value) -> crate::stored_projection::WindowIds,
-    ) -> anyhow::Result<Option<serde_json::Value>> {
-        self.with_connection(|conn| {
-            let window = read::thread_window(conn, thread_id, pick)?;
-            // The window chosen from the outlines is the one chosen from the whole thread, as
-            // of the same commit.
-            #[cfg(debug_assertions)]
-            if let Some(whole) = read::thread_projection(conn, thread_id)? {
-                let picked = window.as_ref().map(pick);
-                debug_assert_eq!(picked, Some(pick(&whole)), "thread {thread_id}");
-            }
-            Ok(window)
-        })
+        window: crate::thread_history::Window,
+    ) -> anyhow::Result<Option<crate::stored_projection::WindowRecords>> {
+        self.with_connection(|conn| Ok(read::thread_window(conn, thread_id, window)?))
     }
 }
 

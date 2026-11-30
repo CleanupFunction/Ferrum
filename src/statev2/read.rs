@@ -220,131 +220,238 @@ fn read_projection(
     Ok(Some(Value::Object(projection)))
 }
 
-/// The turn item fields a window is chosen by: its columns, and from its record only what the
-/// columns lack, read only for the types that have it (a tool's record can be megabytes).
-const TURN_ITEM_OUTLINES: &str = "SELECT turn_item_id, ordinal, type, run_id, node_id, status,
-        CASE WHEN type IN ('user_message', 'notification')
-          THEN json_extract(payload_json, '$.inputIntent') END,
-        CASE WHEN type IN ('user_message', 'notification')
-          THEN json_extract(payload_json, '$.createdBy') END,
-        CASE WHEN type IN ('approval_request', 'user_input_request')
-          THEN json_extract(payload_json, '$.requestId') END,
-        CASE WHEN type IN ('user_message', 'assistant_message')
-          THEN json_extract(payload_json, '$.messageId') END
-    FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1
-    ORDER BY ordinal ASC, turn_item_id ASC";
-const TURN_ITEM_FIELDS: [&str; 10] = [
-    "id",
-    "ordinal",
-    "type",
-    "runId",
-    "nodeId",
-    "status",
-    "inputIntent",
-    "createdBy",
-    "requestId",
-    "messageId",
-];
-/// The node fields a window is chosen by, in the order the whole read gives nodes.
-const NODE_OUTLINES: &str = "SELECT node_id, parent_node_id, status
-    FROM orchestration_v2_projection_nodes WHERE thread_id = ?1
-    ORDER BY COALESCE(started_at, ''), node_id ASC";
-const NODE_FIELDS: [&str; 3] = ["id", "parentNodeId", "status"];
+/// A thread's timeline rows (`projection_shell::visible_turn_items`): its turn items but a rolled
+/// back run's, input still waiting in a queued or cancelled run, and a superseded attempt's stop
+/// result whose run has no stop request. Selects from `item`, the thread being `?1`.
+const TIMELINE: &str = "FROM orchestration_v2_projection_turn_items AS item
+    LEFT JOIN orchestration_v2_projection_runs AS run
+      ON run.run_id = item.run_id AND run.thread_id = item.thread_id
+    WHERE item.thread_id = ?1
+      AND run.status IS NOT 'rolled_back'
+      AND NOT (item.type = 'user_message' AND run.status IN ('queued', 'cancelled')
+        AND json_extract(item.payload_json, '$.inputIntent') = 'queued_turn')
+      AND NOT (item.type = 'run_interrupt_result'
+        AND item.run_id IS NOT NULL AND item.node_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts AS attempt
+          WHERE attempt.thread_id = item.thread_id AND attempt.run_id = item.run_id
+            AND attempt.root_node_id = item.node_id AND attempt.status = 'superseded')
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items AS request
+          WHERE request.thread_id = item.thread_id AND request.run_id = item.run_id
+            AND request.type = 'run_interrupt_request'))";
 
-/// Rows of `sql` as records of `fields`, a field left out where its column is null.
-fn outlines(
+fn id_list<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
+    Value::from(ids.into_iter().collect::<Vec<_>>()).to_string()
+}
+
+/// The records `sql` selects (its one column, `payload_json`) for `args`.
+fn records(
     conn: &Connection,
     sql: &str,
-    thread_id: &str,
-    fields: &[&str],
+    args: impl rusqlite::Params,
 ) -> rusqlite::Result<Vec<Value>> {
     let mut statement = conn.prepare_cached(sql)?;
-    let mut rows = statement.query([thread_id])?;
+    let mut rows = statement.query(args)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let mut record = Map::new();
-        for (index, field) in fields.iter().enumerate() {
-            let value = match row.get::<_, rusqlite::types::Value>(index)? {
-                rusqlite::types::Value::Integer(n) => json!(n),
-                rusqlite::types::Value::Real(n) => json!(n),
-                rusqlite::types::Value::Text(text) => json!(text),
-                rusqlite::types::Value::Null | rusqlite::types::Value::Blob(_) => continue,
-            };
-            record.insert((*field).to_owned(), value);
-        }
-        out.push(Value::Object(record));
+        out.push(decode(&row.get::<_, String>(0)?)?);
     }
     Ok(out)
 }
 
-/// The records of `table` whose `id_column` is one of `ids`, by id.
-fn records_by_id(
-    conn: &Connection,
-    table: &str,
-    id_column: &str,
-    ids: &std::collections::HashSet<String>,
-) -> rusqlite::Result<std::collections::HashMap<String, Value>> {
-    let sql = format!(
-        "SELECT {id_column}, payload_json FROM {table} WHERE {id_column} IN (SELECT value FROM json_each(?1))"
-    );
-    let mut statement = conn.prepare_cached(&sql)?;
-    let ids = Value::from(ids.iter().map(String::as_str).collect::<Vec<_>>()).to_string();
-    let mut rows = statement.query([ids])?;
-    let mut out = std::collections::HashMap::new();
-    while let Some(row) = rows.next()? {
-        out.insert(row.get::<_, String>(0)?, decode(&row.get::<_, String>(1)?)?);
-    }
-    Ok(out)
+/// The key a timeline row sorts by.
+fn row_key(item: &Value) -> (i64, String) {
+    (
+        item["ordinal"].as_i64().unwrap_or_default(),
+        item["id"].as_str().unwrap_or_default().to_owned(),
+    )
 }
 
-/// One thread's projection for a window of it (`getThreadSnapshotWindow`), `None` when the
-/// database has no row for it. Every collection is read whole but the two that grow with the
-/// thread's work: its turn items and nodes are read as outlines, the fields a window is chosen by,
-/// and `pick` chooses the window from that projection. The records it keeps are then read whole
-/// and take their outlines' places, so a window chosen from the result is the one `pick` chose,
-/// and its records are what [`thread_projection`] reads. Records outside it stay outlines.
+/// One thread's `window` (`getThreadSnapshotWindow`), chosen here as the database's queries choose
+/// it, `None` when the database has no row for the thread. Only the window's timeline rows are
+/// read: the anchors that start turns choose where it starts, its rows are read newest first up to
+/// its row limit, and the nodes are those its records can name, their ancestors and the live
+/// ones. Every other collection is small and read whole.
 pub(crate) fn thread_window(
     conn: &Connection,
     thread_id: &str,
-    pick: &dyn Fn(&Value) -> crate::stored_projection::WindowIds,
-) -> rusqlite::Result<Option<Value>> {
-    let outline = |key: &str| match key {
-        "turnItems" => Some(outlines(
-            conn,
-            TURN_ITEM_OUTLINES,
-            thread_id,
-            &TURN_ITEM_FIELDS,
-        )),
-        "nodes" => Some(outlines(conn, NODE_OUTLINES, thread_id, &NODE_FIELDS)),
-        _ => None,
-    };
-    let Some(mut projection) = read_projection(conn, thread_id, Some(&outline))? else {
+    window: crate::thread_history::Window,
+) -> rusqlite::Result<Option<crate::stored_projection::WindowRecords>> {
+    use std::collections::{HashMap, HashSet};
+    let later = |key: &str| matches!(key, "turnItems" | "nodes").then(|| Ok(Vec::new()));
+    let Some(mut projection) = read_projection(conn, thread_id, Some(&later))? else {
         return Ok(None);
     };
-    let (items, nodes) = pick(&projection);
-    for (key, table, column, ids) in [
-        (
-            "turnItems",
-            "orchestration_v2_projection_turn_items",
-            "turn_item_id",
-            items,
-        ),
-        (
-            "nodes",
-            "orchestration_v2_projection_nodes",
-            "node_id",
-            nodes,
-        ),
-    ] {
-        let mut records = records_by_id(conn, table, column, &ids)?;
-        for record in projection[key].as_array_mut().into_iter().flatten() {
-            let id = record["id"].as_str().unwrap_or_default();
-            if let Some(whole) = records.remove(id) {
-                *record = whole;
+    // Where the window starts, and how many rows the newest user turn has from there on.
+    let mut start: Option<(i64, String)> = None;
+    let mut newest_turn_rows = None;
+    if window == crate::thread_history::Window::Snapshot {
+        let sql = format!(
+            "SELECT item.turn_item_id, item.ordinal, item.type, item.run_id,
+                json_extract(item.payload_json, '$.inputIntent'),
+                json_extract(item.payload_json, '$.createdBy')
+            {TIMELINE} AND item.type IN ('user_message', 'notification')
+            ORDER BY item.ordinal ASC, item.turn_item_id ASC"
+        );
+        let mut statement = conn.prepare_cached(&sql)?;
+        let inputs = statement
+            .query_map([thread_id], |row| {
+                let mut input = Map::new();
+                input.insert("id".into(), json!(row.get::<_, String>(0)?));
+                input.insert("ordinal".into(), json!(row.get::<_, i64>(1)?));
+                input.insert("type".into(), json!(row.get::<_, String>(2)?));
+                for (index, key) in [(3, "runId"), (4, "inputIntent"), (5, "createdBy")] {
+                    if let Some(text) = row.get::<_, Option<String>>(index)? {
+                        input.insert(key.into(), json!(text));
+                    }
+                }
+                Ok(Value::Object(input))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (boundary, latest) = crate::thread_history::window_anchors(&inputs, window);
+        start = boundary.map(row_key);
+        if let Some(latest) = latest {
+            let from = row_key(latest).max(start.clone().unwrap_or_default());
+            let sql = format!(
+                "SELECT COUNT(*) FROM (SELECT 1 {TIMELINE}
+                    AND (item.ordinal, item.turn_item_id) >= (?2, ?3) LIMIT ?4)"
+            );
+            let count: i64 = conn.prepare_cached(&sql)?.query_row(
+                params![
+                    thread_id,
+                    from.0,
+                    from.1,
+                    crate::thread_history::MAX_TURN_ROWS_COUNTED as i64
+                ],
+                |row| row.get(0),
+            )?;
+            newest_turn_rows = Some(count as usize);
+        }
+    }
+    let row_limit = crate::thread_history::window_row_limit(newest_turn_rows);
+    // The newest rows from the start on.
+    let sql = format!(
+        "SELECT item.turn_item_id, item.type, item.run_id {TIMELINE}
+            AND (?2 IS NULL OR (item.ordinal, item.turn_item_id) >= (?2, ?3))
+        ORDER BY item.ordinal DESC, item.turn_item_id DESC LIMIT ?4"
+    );
+    let (start_ordinal, start_id) = start.unzip();
+    let mut kept: HashSet<String> = HashSet::new();
+    let mut stopped: HashSet<String> = HashSet::new();
+    {
+        let mut statement = conn.prepare_cached(&sql)?;
+        let mut rows = statement.query(params![
+            thread_id,
+            start_ordinal,
+            start_id,
+            row_limit as i64
+        ])?;
+        while let Some(row) = rows.next()? {
+            kept.insert(row.get(0)?);
+            if row.get::<_, String>(1)? == "run_interrupt_result" {
+                if let Some(run) = row.get::<_, Option<String>>(2)? {
+                    stopped.insert(run);
+                }
             }
         }
     }
-    Ok(Some(projection))
+    // The stop requests of the stop results among them.
+    if !stopped.is_empty() {
+        let sql = format!(
+            "SELECT item.turn_item_id {TIMELINE} AND item.type = 'run_interrupt_request'
+                AND item.run_id IN (SELECT value FROM json_each(?2))"
+        );
+        let mut statement = conn.prepare_cached(&sql)?;
+        let runs = id_list(stopped.iter().map(String::as_str));
+        for id in statement.query_map(params![thread_id, runs], |row| row.get::<_, String>(0))? {
+            kept.insert(id?);
+        }
+    }
+    let items = records(
+        conn,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+            WHERE turn_item_id IN (SELECT value FROM json_each(?1))
+            ORDER BY ordinal ASC, turn_item_id ASC",
+        [id_list(kept.iter().map(String::as_str))],
+    )?;
+    // Pending requests' cards outside the window.
+    let pending: Vec<&str> = projection["runtimeRequests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|request| request["status"] == "pending")
+        .filter_map(|request| request["id"].as_str())
+        .collect();
+    let cards = if pending.is_empty() {
+        Vec::new()
+    } else {
+        let sql = format!(
+            "SELECT item.payload_json {TIMELINE}
+                AND item.type IN ('approval_request', 'user_input_request')
+                AND json_extract(item.payload_json, '$.requestId') IN (SELECT value FROM json_each(?2))
+            ORDER BY item.ordinal ASC, item.turn_item_id ASC"
+        );
+        records(conn, &sql, params![thread_id, id_list(pending)])?
+            .into_iter()
+            .filter(|card| card["id"].as_str().is_some_and(|id| !kept.contains(id)))
+            .collect()
+    };
+    // Each message's first row, over every turn item (`sort_messages_by_turn_item_order`).
+    let mut message_ordinals: HashMap<String, i64> = HashMap::new();
+    {
+        let mut statement = conn.prepare_cached(
+            "SELECT json_extract(payload_json, '$.messageId'), ordinal
+            FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ?1 AND type IN ('user_message', 'assistant_message')
+              AND json_valid(payload_json)",
+        )?;
+        let mut rows = statement.query([thread_id])?;
+        while let Some(row) = rows.next()? {
+            if let Some(message) = row.get::<_, Option<String>>(0)? {
+                let ordinal: i64 = row.get(1)?;
+                let entry = message_ordinals.entry(message).or_insert(ordinal);
+                *entry = (*entry).min(ordinal);
+            }
+        }
+    }
+    // The nodes the window's records can name, their ancestors, and the live ones.
+    let mut named: HashSet<&str> = HashSet::new();
+    for item in items.iter().chain(&cards) {
+        named.extend(item["nodeId"].as_str());
+    }
+    for (key, field) in [
+        ("attempts", "rootNodeId"),
+        ("runs", "rootNodeId"),
+        ("runtimeRequests", "nodeId"),
+        ("subagents", "parentNodeId"),
+        ("providerTurns", "nodeId"),
+    ] {
+        for record in projection[key].as_array().into_iter().flatten() {
+            named.extend(record[field].as_str());
+        }
+    }
+    let nodes = records(
+        conn,
+        "WITH RECURSIVE kept(id) AS (
+            SELECT value FROM json_each(?2)
+            UNION SELECT node_id FROM orchestration_v2_projection_nodes
+              WHERE thread_id = ?1 AND status IN ('pending', 'starting', 'running', 'waiting')
+            UNION SELECT node.parent_node_id FROM kept
+              JOIN orchestration_v2_projection_nodes AS node ON node.node_id = kept.id
+              WHERE node.thread_id = ?1 AND node.parent_node_id IS NOT NULL
+        )
+        SELECT node.payload_json FROM kept
+          JOIN orchestration_v2_projection_nodes AS node ON node.node_id = kept.id
+        WHERE node.thread_id = ?1
+        ORDER BY COALESCE(node.started_at, ''), node.node_id ASC",
+        params![thread_id, id_list(named)],
+    )?;
+    projection["turnItems"] = Value::Array(items);
+    projection["nodes"] = Value::Array(nodes);
+    Ok(Some(crate::stored_projection::WindowRecords {
+        projection,
+        cards,
+        message_ordinals,
+    }))
 }
 
 /// The turn items a shell row looks at (`projection_shell::shell` and its

@@ -34,11 +34,18 @@ pub(crate) fn blocking<T>(read: impl FnOnce() -> T) -> T {
     }
 }
 
-/// What a window keeps of a thread: the ids of its turn items and of its nodes.
-pub(crate) type WindowIds = (
-    std::collections::HashSet<String>,
-    std::collections::HashSet<String>,
-);
+/// A window of a thread read from the database (`statev2::read::thread_window`).
+#[derive(Debug, Default)]
+pub(crate) struct WindowRecords {
+    /// The thread's records: every collection whole but its turn items, only the window's
+    /// timeline rows, and its nodes, only those the window can name, their ancestors and the
+    /// live ones.
+    pub projection: Value,
+    /// The pending request cards outside the window, which a window keeps too.
+    pub cards: Vec<Value>,
+    /// The ordinal of each message's first timeline row, for the messages' order.
+    pub message_ordinals: HashMap<String, i64>,
+}
 
 /// Reads one thread's records from the database.
 pub(crate) trait Hydrate: Send + Sync {
@@ -47,15 +54,15 @@ pub(crate) trait Hydrate: Send + Sync {
     /// The whole projection and the slim records, read as of one commit, so
     /// a thread can go back to its slim records (`statev2::read::slim_projections`).
     fn read_both(&self, thread_id: &str) -> anyhow::Result<Option<(Value, Slim)>>;
-    /// The projection for a window of the thread (`statev2::read::thread_window`): the records
-    /// `pick` keeps whole, the other turn items and nodes as outlines.
+    /// A window of the thread (`statev2::read::thread_window`), `None` when the database has no
+    /// row for it.
     fn read_window(
         &self,
         thread_id: &str,
-        pick: &dyn Fn(&Value) -> WindowIds,
-    ) -> anyhow::Result<Option<Value>> {
-        let _ = pick;
-        self.read(thread_id)
+        window: crate::thread_history::Window,
+    ) -> anyhow::Result<Option<WindowRecords>> {
+        let _ = (thread_id, window);
+        Err(anyhow::anyhow!("this source reads no windows"))
     }
 }
 
@@ -303,13 +310,11 @@ impl Stored {
         })
     }
 
-    /// [`Stored::read_detached`] for a window of the thread (`Hydrate::read_window`): only
-    /// the turn items and nodes `pick` keeps are whole, so this answers only what is built from
-    /// that window.
+    /// [`Stored::read_detached`] for a window of the thread (`Hydrate::read_window`).
     pub(crate) fn read_detached_window(
         &self,
-        pick: &dyn Fn(&Value) -> WindowIds,
-    ) -> anyhow::Result<Option<Value>> {
+        window: crate::thread_history::Window,
+    ) -> anyhow::Result<Option<WindowRecords>> {
         let Repr::Lazy(lazy) = &self.0 else {
             return Ok(None);
         };
@@ -317,7 +322,7 @@ impl Stored {
             return Ok(None);
         }
         lazy.source
-            .read_window(&lazy.thread_id, pick)?
+            .read_window(&lazy.thread_id, window)?
             .map(Some)
             .ok_or_else(|| {
                 anyhow::anyhow!(

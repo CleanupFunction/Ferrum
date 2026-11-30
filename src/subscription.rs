@@ -332,12 +332,13 @@ async fn thread_snapshot(control: &ControlState, params: &Value) -> Option<(Valu
     // A long thread's snapshot takes a while to build, so on a runtime worker
     // its other tasks move to another worker meanwhile.
     let snapshot = crate::stored_projection::blocking(|| {
-        let projection = match projection {
-            Some((projection, _)) => projection,
-            None => thread.projection(),
+        // A detached projection read for a window holds only that window.
+        let (projection, windowed) = match projection {
+            Some((projection, _)) => (projection, window.is_some()),
+            None => (thread.projection(), false),
         };
         let _phase = crate::commit_timing::phase("snapshot: window and free");
-        thread.stream_snapshot_of(projection, sequence, params)
+        thread.stream_snapshot_of(projection, windowed, sequence, params)
     });
     // What the subscriber has seen: the thread's revision, which every commit
     // that changes its projection moves on (`thread_events::token`).
