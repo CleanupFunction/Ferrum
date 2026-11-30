@@ -2703,10 +2703,11 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     json!({"_tag":"Fail","error":thread_projection_error(&params["threadId"])}),
                 );
             };
-            match detached.filter(|(_, revision)| *revision == thread.revision) {
+            let projection = match detached.filter(|(_, revision)| *revision == thread.revision) {
                 Some((projection, _)) => thread.snapshot_projection_of(projection),
                 None => thread.snapshot_projection(),
-            }
+            };
+            crate::thread_history::bounded_read(&projection, sequence)
         }
         "orchestration.getTurnDiff" => {
             let thread_id = params["threadId"].as_str().unwrap_or_default();
