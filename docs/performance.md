@@ -148,11 +148,12 @@ The gap was in reading long threads. For `getThreadProjection` the reference rea
 Two changes followed:
 
 - **#451:** `getThreadProjection` answers with the newest window, as the reference does, not the whole thread.
-- **#455:** for a thread no client holds open, both `getThreadProjection` and a bounded `subscribeThread` snapshot read only the window from the database. Each turn item and node is read as an outline (the columns, and the few record fields that choose a window), the window is chosen from that, and only the records it keeps are read whole. It also stopped copying the whole projection each time a window is chosen.
+- **#455:** for a thread no client holds open, both `getThreadProjection` and a bounded `subscribeThread` snapshot read only the window from the database. Each turn item and node is read as an outline (the columns, and the few record fields that choose a window), the window is chosen from that, and only the records it keeps are read whole.
+- **#461:** choosing a window no longer copies the whole projection.
 
 The same 35-minute load then ran again, each build on its own fresh copy of the database:
 
-| Same load, 35 minutes | `main` before | with #451 | with #451 and #455 | Reference |
+| Same load, 35 minutes | `main` before | with #451 | with #451, #455 and #461 | Reference |
 | --- | ---: | ---: | ---: | ---: |
 | CPU, % of a core, mean / p95 | 15.4% / 39.5% | 14.9% / 34.5% | 10.7% / 22.5% | 10.8% / 22.5% |
 | RSS, first-minute mean → last-minute mean | 804 → 811 MiB | 769 → 641 MiB | 602 → 548 MiB | 685 → 690 MiB |
