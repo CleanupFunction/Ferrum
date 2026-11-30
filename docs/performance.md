@@ -124,6 +124,25 @@ The drop to 507 MiB is the release of watched threads 30 s after the last watch 
 
 Most of the startup figure was a moment, not a cost: start-up parsed every thread's slim records at once, reaching 681 MiB before keeping the small part each thread needs. #437 reads them 2048 threads at a time. On a copy of the same database, that took the high-water mark from 690–698 MiB to 432–520 MiB, with warm startup unchanged (2.04 s against 2.05–2.13 s to the first RPC) and cold startup about 0.3 s slower.
 
+### The trial load, on both servers
+
+The same load the trials can now run (`load.py`, 35 minutes) drove each server on its own fresh copy of that 0.1.13 database. The load held a shell subscription and subscriptions to 3 of the 20 largest threads, and sent about 2 requests a second: whole-thread reads of the 20 largest threads (35%), thread searches (30%), config reads (20%) and title lookups (15%). Two turns ran on a fake Codex CLI. Ferrum was `main` at 0331944, the reference 2e830d77; CPU and RSS were sampled every 2 s.
+
+| Same load, 35 minutes | Ferrum | Reference |
+| --- | ---: | ---: |
+| CPU, % of a core, mean / p95 | 15.4% / 39.5% | 10.8% / 22.5% |
+| RSS, first-minute mean → last-minute mean | 804 → 811 MiB | 685 → 690 MiB |
+| `getThreadProjection`, p50 / p99 / max | 32 ms / 1.16 s / 1.39 s | 29 ms / 74 ms / 252 ms |
+| `subscribeThread` (first snapshot), p50 / max | 1.16 s / 1.40 s | 79 ms / 174 ms |
+| `searchThreads`, p50 / p99 | 96 / 166 ms | 67 / 119 ms |
+| `server.getConfig`, p50 / p99 | 5.7 / 12.6 ms | 5.8 / 9.9 ms |
+| `getThreadTitles`, p50 / p99 | 0.3 / 6.4 ms | 1.2 / 2.2 ms |
+| failed requests | 0 of 4,028 | 0 of 4,330 |
+
+Neither server grew in memory over the window. Ferrum completed both fake turns (2.0 s each); the reference completed its first and failed its second, a mismatch between the fixture and its second turn, not a load result.
+
+The gap is in reading long threads. For `getThreadProjection` the reference reads only a bounded window of the thread's rows (`getThreadSnapshotWindow`). For a thread no client holds open, Ferrum reads the whole thread from the database and builds the whole projection before cutting it to the same window. On the largest threads that's about a second a read, and it accounts for most of the extra CPU in this mix. Clients call it once per action (starting a turn, interrupting, reverting, stopping), and a thread the desktop has open is already in memory. So the slow case is mostly agents, and threads no window holds. Reading only the window from the database, as the reference does, is the fix; it's tracked as follow-up work.
+
 ### Side by side on a copy of a real database
 
 The reference (T3 0.1.12, the version that runs that database live) and Ferrum (`main` at 624501f, which includes #316, #337, #340, #347 and #349) were run one after the other on the same read-only online backup of a 33 GB production database with about 7,000 threads (7,173). Each server opened and closed the same 300 threads, then sat idle.
