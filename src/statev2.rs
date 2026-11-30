@@ -489,6 +489,24 @@ impl crate::stored_projection::Hydrate for Reader {
             Ok(slim.map(|slim| (projection, slim)))
         })
     }
+
+    fn read_window(
+        &self,
+        thread_id: &str,
+        pick: &dyn Fn(&serde_json::Value) -> crate::stored_projection::WindowIds,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        self.with_connection(|conn| {
+            let window = read::thread_window(conn, thread_id, pick)?;
+            // The window chosen from the outlines is the one chosen from the whole thread, as
+            // of the same commit.
+            #[cfg(debug_assertions)]
+            if let Some(whole) = read::thread_projection(conn, thread_id)? {
+                let picked = window.as_ref().map(pick);
+                debug_assert_eq!(picked, Some(pick(&whole)), "thread {thread_id}");
+            }
+            Ok(window)
+        })
+    }
 }
 
 /// This server's own threads and projects the database has no row for:
@@ -542,6 +560,8 @@ pub(crate) fn seeded_wide_for_tests(
 ) -> (tempfile::TempDir, Connection) {
     lazy_tests::seeded_wide(count, items, size)
 }
+#[cfg(test)]
+mod window_tests;
 #[cfg(test)]
 mod write_back_tests;
 

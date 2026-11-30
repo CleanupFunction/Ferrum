@@ -815,6 +815,37 @@ fn snapshot_read_with(projection: &Value, user_turn_limit: Option<usize>) -> Val
     read
 }
 
+/// The window a read of a thread answers from: a bounded snapshot's ([`bounded_snapshot`]) or
+/// `orchestration.getThreadProjection`'s ([`bounded_read`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Window {
+    Snapshot,
+    Read,
+}
+
+/// The turn items and nodes `window` keeps of `projection`, a wire projection
+/// (`thread_projection::wire_projection_of`). Only their fields that choose a window are read, so
+/// the projection's other turn items and nodes may be outlines with only those
+/// (`statev2::read::thread_window`); the window is then built from the records with these ids
+/// read whole.
+pub(crate) fn window_ids(
+    projection: &Value,
+    window: Window,
+) -> crate::stored_projection::WindowIds {
+    let limit = match window {
+        Window::Snapshot => PAGE_POLICY.max_user_turns,
+        Window::Read => None,
+    };
+    let read = snapshot_read_with(projection, limit);
+    let ids = |key: &str| {
+        array(&read, key)
+            .iter()
+            .filter_map(|record| record["id"].as_str().map(str::to_owned))
+            .collect()
+    };
+    (ids("turnItems"), ids("nodes"))
+}
+
 /// A bounded snapshot's projection (`getThreadSnapshotWindow`, then
 /// `buildBoundedThreadProjection`), with the cursor to the turns before it and whether there are any.
 pub(crate) fn bounded_snapshot(projection: &Value, seq: u64) -> (Value, Option<String>, bool) {
