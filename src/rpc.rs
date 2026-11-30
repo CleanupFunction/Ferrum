@@ -732,6 +732,41 @@ fn refresh_vcs_after(state: &AppState, method: &str, params: &Value) {
     }
 }
 
+/// `vcs.removeWorktree` of a task folder (its root or its project folder): `None` for any
+/// other path, which Git removes as a single worktree.
+async fn remove_task_folder(state: &AppState, params: &Value) -> Option<Reply> {
+    let path = params["path"].as_str()?;
+    let folder = crate::task_folders::find_containing(&state.local.data_dir, path)?;
+    let target = crate::local_services::vcs::lexical_path(std::path::Path::new(path));
+    if target != std::path::Path::new(&folder.root)
+        && target != std::path::Path::new(&folder.project_path)
+    {
+        return None;
+    }
+    let removal = crate::task_folders::remove(
+        &folder,
+        params["force"] == true,
+        None,
+        Some(&state.local.data_dir),
+    )
+    .await;
+    if removal.kept.is_empty() {
+        return Some(Reply::Success(Value::Null));
+    }
+    let kept: Vec<String> = removal
+        .kept
+        .iter()
+        .map(|(path, reason)| format!("{path} ({reason})"))
+        .collect();
+    Some(Reply::Failure(json!({"_tag": "Fail", "error": {
+        "_tag": "GitCommandError",
+        "operation": "TaskFolders.remove",
+        "command": "git worktree remove",
+        "cwd": params["cwd"],
+        "detail": format!("Kept {}.", kept.join(", ")),
+    }})))
+}
+
 async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) -> Reply {
     if !crate::rpc_known(method) {
         return Reply::defect(format!("Unknown request tag: {method}"));
@@ -1682,6 +1717,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 .cmp(&b["name"].as_str().unwrap_or_default().to_lowercase())
         });
         return Reply::Success(json!({"parentPath":parent,"entries":entries}));
+    }
+    // A thread's worktree may be a task folder: its repositories' worktrees go with it
+    // (`removeIfTaskFolder`).
+    if method == "vcs.removeWorktree" {
+        if let Some(reply) = remove_task_folder(state, params).await {
+            return reply;
+        }
     }
     // The task folder a worktree belongs to: the recorded one whose root is the path or holds it.
     if method == "workspace.taskFolder" {

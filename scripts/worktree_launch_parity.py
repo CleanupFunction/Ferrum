@@ -23,6 +23,12 @@ Flows:
 - task folder in a repository: the project folder is itself a repository (its nested
   repositories `a` and `services/api` untracked in it): the folder is the project's own
   worktree on `feature`, with the nested repositories' worktrees inside.
+- remove task folder: the task folder flow's folder removed with `vcs.removeWorktree` (as the
+  desktop removes a thread's worktree): every repository's worktree goes, and the folder and
+  its record, but not the branches.
+- remove dirty task folder: the same with a file changed in `b`'s worktree: refused without
+  `force` (`b` kept with the reason, the others removed), then removed with it.
+- remove task folder in a repository: the repository project's folder removed the same way.
 """
 import argparse
 from contextlib import ExitStack
@@ -234,7 +240,61 @@ def task_folder_in_repository(server, root, log, tmp):
     return record
 
 
+def removal_state(server, folder, path, repositories):
+    """After a removal: the folder's record, what is left at its path, and each repository's
+    registered worktrees and whether it still has the thread's branch."""
+    found = server.rpc("workspace.taskFolder", {"worktreePath": path or ""}).get("value", {})
+    state = {"task folder": found.get("taskFolder"), "folder exists": bool(path) and Path(path).exists(),
+             "layout": layout(path) if path and Path(path).exists() else None}
+    for name in repositories:
+        repo = folder / name if name != "." else folder
+        listed = git("-C", str(repo), "worktree", "list", "--porcelain").splitlines()
+        state[f"{name} worktrees"] = len([line for line in listed if line.startswith("worktree ")])
+        state[f"{name} has feature"] = bool(git("-C", str(repo), "branch", "--list", "feature"))
+    return state
+
+
+def remove_folder(server, folder, path, force):
+    removed = server.rpc("vcs.removeWorktree", {"cwd": str(folder), "path": path or "", "force": force})
+    return {"_tag": removed.get("_tag"), "value": removed.get("value"),
+            "error": removed.get("cause") if removed.get("_tag") != "Success" else None}
+
+
+def remove_task_folder(server, root, log, tmp):
+    record = task_folder(server, root, log, tmp)
+    folder = root / "projects" / "workspace"
+    path = record["thread"]["worktreePath"]
+    record["remove"] = remove_folder(server, folder, path, False)
+    record["after remove"] = removal_state(server, folder, path, ("a", "b", "services/api"))
+    return record
+
+
+def remove_dirty_task_folder(server, root, log, tmp):
+    record = task_folder(server, root, log, tmp)
+    folder = root / "projects" / "workspace"
+    path = record["thread"]["worktreePath"]
+    if path:
+        (Path(path) / "b" / "README.md").write_text("changed in the task folder\n")
+    record["remove"] = remove_folder(server, folder, path, False)
+    record["after remove"] = removal_state(server, folder, path, ("a", "b", "services/api"))
+    record["forced remove"] = remove_folder(server, folder, path, True)
+    record["after forced remove"] = removal_state(server, folder, path, ("a", "b", "services/api"))
+    return record
+
+
+def remove_task_folder_in_repository(server, root, log, tmp):
+    record = task_folder_in_repository(server, root, log, tmp)
+    folder = root / "projects" / "monorepo"
+    path = record["thread"]["worktreePath"]
+    record["remove"] = remove_folder(server, folder, path, False)
+    record["after remove"] = removal_state(server, folder, path, (".", "a", "services/api"))
+    return record
+
+
 FLOWS = (("single repository", single_repository),
+         ("remove task folder", remove_task_folder),
+         ("remove dirty task folder", remove_dirty_task_folder),
+         ("remove task folder in a repository", remove_task_folder_in_repository),
          ("task folder in a repository", task_folder_in_repository),
          ("task folder", task_folder),
          ("task folder with one repository", task_folder_selected),

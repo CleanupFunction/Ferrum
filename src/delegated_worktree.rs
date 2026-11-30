@@ -353,9 +353,15 @@ pub(crate) async fn prepare(state: Arc<AppState>, command_id: &str, thread_id: &
                         .is_some_and(|(path, _)| *path == folder.project_path)
                 });
             if let (Some(folder), Some((_, branch))) = (&task_folder, &created) {
-                let kept = crate::task_folders::remove(folder, true, Some(branch)).await;
+                let removal = crate::task_folders::remove(
+                    folder,
+                    true,
+                    Some(branch),
+                    Some(&state.local.data_dir),
+                )
+                .await;
+                let kept = removal.kept;
                 if kept.is_empty() {
-                    crate::task_folders::forget(&state.local.data_dir, &folder.root);
                     let _ = dispatch(
                         &state,
                         json!({

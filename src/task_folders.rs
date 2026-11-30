@@ -545,72 +545,185 @@ pub(crate) async fn create(
     .await;
     if let Err(error) = made {
         // What was made goes again, so a failed launch leaves nothing behind.
-        remove(&folder, true, Some(&branch)).await;
+        remove(&folder, true, Some(&branch), None).await;
         return Err(error);
     }
     Ok((folder, branch))
 }
 
-/// Removes a task folder: its repositories' worktrees (deepest first, with their branch when
-/// `branch` is given), its links and its root. Returns the paths it had to keep.
-pub(crate) async fn remove(folder: &TaskFolder, force: bool, branch: Option<&str>) -> Vec<String> {
-    let mut kept = Vec::new();
-    let mut repositories = folder.repositories.clone();
-    repositories.sort_by_key(|r| std::cmp::Reverse(r.worktree_path.len()));
-    for repository in &repositories {
-        let removed = crate::local_services::vcs::remove_worktree(
-            &repository.repository_path,
-            &repository.worktree_path,
-            force,
-        )
-        .await;
-        match removed {
-            Ok(_) => {
-                if let Some(branch) = branch {
-                    let _ = git_ok(
-                        Path::new(&repository.repository_path),
-                        &["branch", "-D", branch],
-                    )
-                    .await;
-                }
-            }
-            Err(_) => kept.push(repository.worktree_path.clone()),
-        }
-    }
-    if kept.is_empty() && folder.project_is_worktree {
-        let removed = crate::local_services::vcs::remove_worktree(
-            &folder.project_root,
-            &folder.project_path,
-            force,
-        )
-        .await;
-        match removed {
-            Ok(_) => {
-                if let Some(branch) = branch {
-                    let _ =
-                        git_ok(Path::new(&folder.project_root), &["branch", "-D", branch]).await;
-                }
-            }
-            Err(_) => kept.push(folder.project_path.clone()),
-        }
-    }
-    if kept.is_empty() {
-        remove_links(Path::new(&folder.root));
-        let _ = std::fs::remove_dir_all(&folder.root);
-    }
-    kept
+/// What a removal took away, and what it kept with the reason (`TaskFolderRemoval`).
+#[derive(Default)]
+pub(crate) struct Removal {
+    pub(crate) removed: Vec<String>,
+    pub(crate) kept: Vec<(String, String)>,
 }
 
-/// Removes the links (and the folders holding only links) under `dir`.
-fn remove_links(dir: &Path) {
-    for entry in sorted_children(dir) {
-        if entry.is_symlink() {
-            let _ = std::fs::remove_file(&entry);
-        } else if entry.is_dir() {
-            remove_links(&entry);
-            let _ = std::fs::remove_dir(&entry);
+fn depth(path: &str) -> usize {
+    Path::new(path).components().count()
+}
+
+fn within(inner: &str, outer: &str) -> bool {
+    Path::new(inner).starts_with(outer)
+}
+
+/// `removeCheckout` and `removeOne`: a checkout that is gone is pruned from its repository.
+async fn remove_checkout(
+    repository: &str,
+    worktree: &str,
+    force: bool,
+    branch: Option<&str>,
+    removal: &mut Removal,
+) -> bool {
+    if !Path::new(worktree).exists() {
+        let _ = git_ok(Path::new(repository), &["worktree", "prune"]).await;
+        return true;
+    }
+    match crate::local_services::vcs::remove_worktree(repository, worktree, force).await {
+        Ok(_) => {
+            if let Some(branch) = branch {
+                let _ = git_ok(Path::new(repository), &["branch", "-D", branch]).await;
+            }
+            removal.removed.push(worktree.to_owned());
+            true
+        }
+        Err(error) => {
+            let reason = error["detail"]
+                .as_str()
+                .or(error["message"].as_str())
+                .unwrap_or("git worktree remove failed");
+            removal.kept.push((worktree.to_owned(), reason.to_owned()));
+            false
         }
     }
+}
+
+/// `TaskFolders.remove`: the repositories' worktrees, deepest first, then the project's own
+/// worktree or its links, then the folder. What fails is kept with its reason, and so is
+/// whatever holds it. With `data_dir` the record follows the disk (`forget`).
+pub(crate) async fn remove(
+    folder: &TaskFolder,
+    force: bool,
+    branch: Option<&str>,
+    data_dir: Option<&Path>,
+) -> Removal {
+    let mut removal = Removal::default();
+    let mut remaining = folder.repositories.clone();
+    let mut repositories = folder.repositories.clone();
+    repositories.sort_by_key(|r| std::cmp::Reverse(depth(&r.worktree_path)));
+    for repository in &repositories {
+        if removal
+            .kept
+            .iter()
+            .any(|(kept, _)| within(kept, &repository.worktree_path))
+        {
+            removal.kept.push((
+                repository.worktree_path.clone(),
+                "holds a repository that was kept".into(),
+            ));
+            continue;
+        }
+        let path = &repository.worktree_path;
+        if !remove_checkout(
+            &repository.repository_path,
+            path,
+            force,
+            branch,
+            &mut removal,
+        )
+        .await
+        {
+            continue;
+        }
+        remaining.retain(|r| &r.worktree_path != path);
+        if let Some(data_dir) = data_dir {
+            let _ = put(
+                data_dir,
+                &TaskFolder {
+                    repositories: remaining.clone(),
+                    ..folder.clone()
+                },
+            );
+        }
+    }
+    let project = &folder.project_path;
+    let holds_kept = removal.kept.iter().any(|(kept, _)| within(kept, project));
+    if folder.project_is_worktree {
+        if holds_kept {
+            if Path::new(project).exists() {
+                removal
+                    .kept
+                    .push((project.clone(), "holds a repository that was kept".into()));
+            }
+        } else {
+            remove_checkout(&folder.project_root, project, force, branch, &mut removal).await;
+        }
+    } else if !holds_kept {
+        let mut gone = holds_only_links(Path::new(project)) && remove_links(Path::new(project));
+        if !gone && force {
+            gone = std::fs::remove_dir_all(project).is_ok();
+        }
+        if gone {
+            removal.removed.push(project.clone());
+        } else {
+            removal.kept.push((
+                project.clone(),
+                "has files that exist only in this folder".into(),
+            ));
+        }
+    }
+    if removal.kept.is_empty() {
+        let root = Path::new(&folder.root);
+        let mut gone = remove_links(root);
+        if !gone && force {
+            gone = std::fs::remove_dir_all(root).is_ok() || !root.exists();
+        }
+        if !gone {
+            removal.kept.push((
+                folder.root.clone(),
+                "has files that exist only in this folder".into(),
+            ));
+        } else if let Some(data_dir) = data_dir {
+            forget(data_dir, &folder.root);
+        }
+    }
+    removal
+}
+
+fn is_repository(path: &Path) -> bool {
+    path.join(".git").exists()
+}
+
+/// `holdsOnlyLinks`: only links and folders of links are inside.
+fn holds_only_links(target: &Path) -> bool {
+    if target.is_symlink() || !target.exists() {
+        return true;
+    }
+    if !target.is_dir() || is_repository(target) {
+        return false;
+    }
+    sorted_children(target)
+        .iter()
+        .all(|entry| holds_only_links(entry))
+}
+
+/// `removeLinks`: the links under `target`, and the folders left empty; whether nothing is left.
+fn remove_links(target: &Path) -> bool {
+    if target.is_symlink() {
+        return std::fs::remove_file(target).is_ok();
+    }
+    if !target.exists() {
+        return true;
+    }
+    if !target.is_dir() || is_repository(target) {
+        return false;
+    }
+    let mut empty = true;
+    for entry in sorted_children(target) {
+        if !remove_links(&entry) {
+            empty = false;
+        }
+    }
+    empty && std::fs::remove_dir(target).is_ok()
 }
 
 /// The recorded task folders (`TaskFolderStore`), kept in the server's data folder.
