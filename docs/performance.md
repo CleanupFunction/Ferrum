@@ -145,33 +145,32 @@ The gap was in reading long threads. For `getThreadProjection` the reference rea
 
 #### Reading only the window
 
-Two changes followed:
+Three changes followed:
 
 - **#451:** `getThreadProjection` answers with the newest window, as the reference does, not the whole thread.
-- **#455:** for a thread no client holds open, both `getThreadProjection` and a bounded `subscribeThread` snapshot read only the window from the database. Each turn item and node is read as an outline (the columns, and the few record fields that choose a window), the window is chosen from that, and only the records it keeps are read whole.
-- **#461:** choosing a window no longer copies the whole projection.
+- **#455 and #461:** for a thread no client holds open, both `getThreadProjection` and a bounded `subscribeThread` snapshot read only the window's records from the database. The window was still chosen in memory, from an outline of every turn item and node.
+- **#462:** the window is chosen in SQL, as the reference's `getThreadSnapshotWindow` does, and no row outside it is read:
+  - the timeline rule is a query;
+  - only the turn-starting rows are read to find the user-turn boundary;
+  - the newest rows are read from the end of the ordinal index up to the row limit;
+  - nodes are read only if the window's records name them, or as their ancestors.
 
 The same 35-minute load then ran again, each build on its own fresh copy of the database:
 
-| Same load, 35 minutes | `main` before | with #451 | with #451, #455 and #461 | Reference |
-| --- | ---: | ---: | ---: | ---: |
-| CPU, % of a core, mean / p95 | 15.4% / 39.5% | 14.9% / 34.5% | 10.7% / 22.5% | 10.8% / 22.5% |
-| RSS, first-minute mean → last-minute mean | 804 → 811 MiB | 769 → 641 MiB | 602 → 548 MiB | 685 → 690 MiB |
-| `getThreadProjection`, p50 / p99 / max | 32 ms / 1.16 s / 1.39 s | 34 ms / 548 ms / 645 ms | 23 ms / 286 ms / 337 ms | 29 ms / 74 ms / 252 ms |
-| `subscribeThread` (first snapshot), p50 / max | 1.16 s / 1.40 s | 1.02 s / 1.80 s | 509 ms / 640 ms | 79 ms / 174 ms |
-| `searchThreads`, p50 / p99 | 96 / 166 ms | 100 / 168 ms | 94 / 147 ms | 67 / 119 ms |
-| failed requests | 0 of 4,028 | 0 of 4,209 | 0 of 4,213 | 0 of 4,330 |
+| Same load, 35 minutes | `main` before | #451 | #451, #455, #461 | #451–#462 | Reference |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU, % of a core, mean / p95 | 15.4% / 39.5% | 14.9% / 34.5% | 10.7% / 22.5% | 8.4% / 16.0% | 10.8% / 22.5% |
+| RSS, first-minute mean → last-minute mean | 804 → 811 MiB | 769 → 641 MiB | 602 → 548 MiB | 468 → 461 MiB | 685 → 690 MiB |
+| `getThreadProjection`, p50 / p99 / max | 32 ms / 1.16 s / 1.39 s | 34 ms / 548 ms / 645 ms | 23 ms / 286 ms / 337 ms | 25 ms / 105 ms / 171 ms | 29 ms / 74 ms / 252 ms |
+| `subscribeThread` (first snapshot), p50 / max | 1.16 s / 1.40 s | 1.02 s / 1.80 s | 509 ms / 640 ms | 232 ms / 254 ms | 79 ms / 174 ms |
+| `searchThreads`, p50 / p99 | 96 / 166 ms | 100 / 168 ms | 94 / 147 ms | 97 / 155 ms | 67 / 119 ms |
+| failed requests | 0 of 4,028 | 0 of 4,209 | 0 of 4,213 | 0 of 4,213 | 0 of 4,330 |
 
-CPU now matches the reference, and memory stays below it. Long threads are still slower to read:
+Ferrum now uses less CPU and memory than the reference under this load. It is still slower on two reads:
 
-- **`getThreadProjection`:** p99 is 286 ms against 74 ms. The p99 comes from the five largest threads (5,000–12,000 turn items). On the largest, a read takes about 150 ms on an idle machine:
-  - about 60 ms in the database;
-  - about 45 ms choosing the window from about 12,000 outlines;
-  - about 25 ms building the wire projection;
-  - about 20 ms for the bounded answer.
-
-  The reference chooses its window in SQL and never builds the other rows.
-- **`subscribeThread`:** only 3 first snapshots are in each run (one per watched thread), so its figures are rough. Its remaining time is not yet broken down.
+- **`getThreadProjection`:** p99 is 105 ms against 74 ms, though Ferrum's maximum is lower (171 ms against 252 ms). Reading a window and building its answer takes at most 83 ms on any thread of the database, on an idle machine. That was measured by an opt-in test that compares every thread's window answer with its whole-thread answer (7,236 threads).
+- **`subscribeThread`:** p50 is 232 ms against 79 ms. A snapshot's window can hold up to 502 rows, against 77 for `getThreadProjection`, and Ferrum reads each of those rows' whole record, tool output included, to build the wire items. The reference folds a finished turn's work rows (`deferWork`) and reads less. Each run has only 3 first snapshots (one per watched thread), so these figures are rough.
+- **`searchThreads`** is also slower (97 against 67 ms at p50), unchanged by this work.
 
 ### Side by side on a copy of a real database
 
