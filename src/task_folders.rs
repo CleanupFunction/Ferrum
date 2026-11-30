@@ -136,8 +136,9 @@ pub(crate) async fn thread_repositories(
     worktree_path: Option<&str>,
 ) -> Vec<crate::workspace::CheckpointRepository> {
     let folders: Vec<crate::workspace::CheckpointRepository> = match worktree_path {
-        Some(worktree_path) => find_containing(data_dir, worktree_path)
-            .map(|folder| {
+        Some(worktree_path) => match find_containing(data_dir, worktree_path) {
+            Some(folder) => {
+                let since = checked_out_since(worktree_path, &folder, tracked).await;
                 folder
                     .repositories
                     .into_iter()
@@ -146,9 +147,11 @@ pub(crate) async fn thread_repositories(
                         label: repository.name,
                         repository_path: repository.repository_path,
                     })
+                    .chain(since)
                     .collect()
-            })
-            .unwrap_or_default(),
+            }
+            None => Vec::new(),
+        },
         None if project_root.is_empty() => Vec::new(),
         None => list(Path::new(project_root), tracked)
             .await
@@ -194,6 +197,58 @@ pub(crate) async fn thread_repositories(
     let mut all = folders;
     all.extend(found);
     all
+}
+
+/// `checkedOutSince`: a repository of the project an agent checked out where the task folder
+/// would have put it, after the folder was laid out. Only those inside the thread's own folder
+/// count (they need no grant); the thread's folder itself does not.
+async fn checked_out_since(
+    worktree_path: &str,
+    folder: &TaskFolder,
+    tracked: &[Value],
+) -> Vec<crate::workspace::CheckpointRepository> {
+    if folder.project_root.is_empty() {
+        return Vec::new();
+    }
+    let cwd = real_path(Path::new(worktree_path));
+    let recorded: BTreeSet<&str> = folder
+        .repositories
+        .iter()
+        .flat_map(|repository| {
+            [
+                repository.repository_path.as_str(),
+                repository.worktree_path.as_str(),
+            ]
+        })
+        .collect();
+    let anchor = Path::new(&folder.anchor);
+    let mut found = Vec::new();
+    for entry in list(Path::new(&folder.project_root), tracked).await {
+        let (Some(path), Some(name)) = (entry["path"].as_str(), entry["name"].as_str()) else {
+            continue;
+        };
+        let Ok(relative) = Path::new(path).strip_prefix(anchor) else {
+            continue;
+        };
+        if recorded.contains(path) {
+            continue;
+        }
+        let checkout = Path::new(&folder.root).join(relative);
+        let checkout_text = checkout.display().to_string();
+        if recorded.contains(checkout_text.as_str()) || !checkout.join(".git").exists() {
+            continue;
+        }
+        let real = real_path(&checkout);
+        if real == cwd || !real.starts_with(&cwd) {
+            continue;
+        }
+        found.push(crate::workspace::CheckpointRepository {
+            cwd: checkout_text,
+            label: name.to_owned(),
+            repository_path: path.to_owned(),
+        });
+    }
+    found
 }
 
 /// `THREAD_SUBMODULES_MAX`: each one costs a status per turn.

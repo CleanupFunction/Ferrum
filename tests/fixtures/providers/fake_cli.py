@@ -75,6 +75,12 @@ Steps:
                              text, up to n more times ("retried" in the log),
                              "retryDelay" seconds apart (default none); with
                              "retryUntilText" instead, while it does not.
+  {"writeFiles": {"path": "text"}}  write files the turn changes: absolute, or
+                             relative to the turn's folder (the `cwd` of the
+                             last turn/start or thread/start, else the folder
+                             the CLI runs in)
+  {"git": ["clone", ...]}    run git with these arguments in that folder, as an
+                             agent's command would (it must succeed)
 
 A request the scenario does not expect is answered from SIDE_REPLIES (or the
 scenario's own "replies" by method; a Pi RPC command from "piReplies" by type), so a client that reads its config or
@@ -277,6 +283,14 @@ def answer(message):
 
 # The last request read with each method (for "$id:<method>").
 last_by_method = {}
+
+
+def turn_folder():
+    """The folder the server named for the turn (its `turn/start` or `thread/start` `cwd`), else
+    the one the CLI runs in: relative writes and commands run there."""
+    return next((params["cwd"] for params in (
+        last_by_method.get(method, {}).get("params") for method in ("turn/start", "thread/start"))
+        if isinstance(params, dict) and isinstance(params.get("cwd"), str)), os.getcwd())
 
 
 def receive():
@@ -632,14 +646,15 @@ while index < len(steps) or resumes:
     elif "writeFiles" in step:
         # Files the turn changes: absolute, or relative to the folder the server named for the
         # turn (its `turn/start` or `thread/start` `cwd`), else the one it runs in.
-        base = next((params["cwd"] for params in (
-            last_by_method.get(method, {}).get("params") for method in ("turn/start", "thread/start"))
-            if isinstance(params, dict) and isinstance(params.get("cwd"), str)), os.getcwd())
+        base = turn_folder()
         for relative, content in step["writeFiles"].items():
             target = os.path.join(base, relative)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "w") as handle:
                 handle.write(content)
+    elif "git" in step:
+        import subprocess
+        subprocess.run(["git", *step["git"]], cwd=turn_folder(), check=True, capture_output=True)
     elif "stderr" in step:
         sys.stderr.write(step["stderr"] + "\n")
         sys.stderr.flush()

@@ -1871,7 +1871,7 @@ impl Thread {
                 "ordinalWithinScope": checkpoint.ordinal,
                 "appRunOrdinal": null,
                 "ref": checkpoint.tree,
-                "status": "ready",
+                "status": if checkpoint.missing { "missing" } else { "ready" },
                 "files": checkpoint.files,
                 "capturedAt": iso(checkpoint.captured_at),
             }));
@@ -2124,6 +2124,7 @@ fn stored_repository_checkpoints(projection: &Value) -> Vec<crate::RepositoryChe
                 ordinal: checkpoint["ordinalWithinScope"].as_u64().unwrap_or(0),
                 run_ordinal: run.and_then(named_ordinal).unwrap_or(0),
                 baseline: checkpoint["runId"].is_null(),
+                missing: checkpoint["status"] == "missing",
                 tree: checkpoint["ref"].as_str().unwrap_or_default().to_owned(),
                 files: checkpoint["files"].as_array().cloned().unwrap_or_default(),
                 captured_at: iso_millis(&checkpoint["capturedAt"]),
