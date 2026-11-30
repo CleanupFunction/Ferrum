@@ -29,6 +29,10 @@ Flows:
 - remove dirty task folder: the same with a file changed in `b`'s worktree: refused without
   `force` (`b` kept with the reason, the others removed), then removed with it.
 - remove task folder in a repository: the repository project's folder removed the same way.
+- add repository: the task folder flow with `repositories: [a]`, then
+  `workspace.addTaskFolderRepository` adds `b` (started at its default branch) and
+  `services/api` (whose `feature` branch already exists, so it is checked out). Refused: `a`
+  again, a folder that is no repository, and a thread that does not exist.
 """
 import argparse
 from contextlib import ExitStack
@@ -291,7 +295,38 @@ def remove_task_folder_in_repository(server, root, log, tmp):
     return record
 
 
+def sorted_folder(found):
+    task = found.get("value") if found.get("_tag") == "Success" else None
+    if isinstance(task, dict):
+        task = {**task, "repositories": sorted(task.get("repositories", []), key=lambda r: r["worktreePath"])}
+    return {"_tag": found.get("_tag"), "value": task,
+            "error": found.get("cause") if found.get("_tag") != "Success" else None}
+
+
+def add_repository(server, root, log, tmp):
+    record = task_folder_selected(server, root, log, tmp)
+    folder = root / "projects" / "workspace"
+    path = record["thread"]["worktreePath"]
+    git("-C", str(folder / "services" / "api"), "branch", "feature")
+
+    def add(thread, repository):
+        return sorted_folder(server.rpc("workspace.addTaskFolderRepository",
+                                        {"threadId": thread, "repositoryPath": str(repository)}))
+
+    record["add b"] = add(LAUNCHED, folder / "b")
+    record["add services/api"] = add(LAUNCHED, folder / "services" / "api")
+    record["add a again"] = add(LAUNCHED, folder / "a")
+    record["add a plain folder"] = add(LAUNCHED, folder / "notes")
+    record["add to a missing thread"] = add("thread:missing", folder / "b")
+    record["layout after adding"] = layout(path) if path else None
+    record["branches after adding"] = {
+        name: bool(git("-C", str(folder / name), "branch", "--list", "feature"))
+        for name in ("a", "b", "services/api")}
+    return record
+
+
 FLOWS = (("single repository", single_repository),
+         ("add repository", add_repository),
          ("remove task folder", remove_task_folder),
          ("remove dirty task folder", remove_dirty_task_folder),
          ("remove task folder in a repository", remove_task_folder_in_repository),
