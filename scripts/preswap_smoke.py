@@ -162,6 +162,15 @@ def tool_answers(log):
     return out
 
 
+def driver_failure(server):
+    """The error that ended the driver's turn, if its run failed."""
+    view = server.rpc("orchestration.getThreadProjection", {"threadId": THREAD}).get("value") or {}
+    if not any(run.get("status") == "failed" for run in view.get("runs", [])):
+        return None
+    errors = [item.get("failure") or {} for item in view.get("turnItems", []) if item.get("type") == "error"]
+    return (errors[-1].get("message") if errors else None) or "no error item"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--database", type=Path, required=True,
@@ -182,20 +191,24 @@ def main():
               file=sys.stderr)
         return 2
     checks = Checks()
-    with TemporaryDirectory(dir=work, prefix="preswap-smoke-") as tmp:
-        tmp = Path(tmp)
+    # The fake CLI, its fixture and its log go in the system temporary directory whatever --work-dir
+    # is: the harness keeps a provider program on the server's PATH only when its real file is there
+    # (or in the fixtures), and hides any other as the host's own, real CLI.
+    with TemporaryDirectory(dir=work, prefix="preswap-smoke-") as tmp, \
+            TemporaryDirectory(prefix="preswap-smoke-fakes-") as fakes:
+        tmp, fakes = Path(tmp), Path(fakes)
         GIT_ISOLATION.update(isolated_git_env(tmp / "git"))
         home = tmp / "home"
         if checks.run(f"copy the database ({size >> 20} MiB)", lambda: str(copy_database(args.database, home))) is None:
             return 1
-        scenario = tmp / "fixture.json"
+        scenario = fakes / "fixture.json"
         scenario.write_text(json.dumps(fixture()))
-        fake_bin = tmp / "bin"
+        fake_bin = fakes / "bin"
         write_fake_clis(fake_bin, {"claude"})
-        log = tmp / "provider.log"
+        log = fakes / "provider.log"
         env = {**GIT_ISOLATION, "FAKE_PROVIDER_CLI": str(FIXTURES / "fake_cli.py"), "FAKE_PROVIDER_LOG": str(log),
                "FAKE_PROVIDER_SCENARIO": str(scenario),
-               "PATH": os.pathsep.join([str(fake_bin), path_without(PROVIDER_CLIS | RELAY_TOOLS, tmp / "hidden")])}
+               "PATH": os.pathsep.join([str(fake_bin), path_without(PROVIDER_CLIS | RELAY_TOOLS, fakes / "hidden")])}
         with ExitStack() as stack:
             server = checks.run("start Ferrum on the copy", lambda: Server(
                 stack, args.rust_command, home, secrets.token_urlsafe(32), secrets.token_bytes(32), env))
@@ -228,6 +241,8 @@ def main():
                 success(server.rpc("orchestration.dispatchCommand", seeded["dispatch"]), "the driver's message")
                 deadline = time.monotonic() + args.timeout
                 while time.monotonic() < deadline and len(tool_answers(log)) < len(TOOL_CHECKS):
+                    if (failure := driver_failure(server)) is not None:
+                        raise AssertionError(f"the driver's turn failed: {failure}")
                     time.sleep(0.5)
                 return tool_answers(log)
 
@@ -235,7 +250,7 @@ def main():
             for index, (label, tool, _, _) in enumerate(TOOL_CHECKS):
                 def check(index=index, tool=tool):
                     if index >= len(answers):
-                        raise AssertionError("never called: an earlier call did not answer in time")
+                        raise AssertionError("never called: the driver stopped before this call (see above)")
                     called, failed, text = answers[index]
                     assert called == tool, f"called {called}"
                     if failed:
