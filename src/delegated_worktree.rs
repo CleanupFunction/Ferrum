@@ -554,9 +554,29 @@ async fn run(
             }),
         )
         .await?;
+        // A base taken from its remote is fetched first (`fetchWorktreeBaseCommit`).
+        let mut start_ref = preparation.base_ref.clone();
+        let mut base_ref_name = preparation.base_ref.clone();
+        let remote =
+            if preparation.start_from_origin && std::path::Path::new(root).join(".git").exists() {
+                base_remote(root, &preparation.base_ref).await
+            } else {
+                None
+            };
+        match &remote {
+            Some(remote) => {
+                tracker.stage_status(thread_id, "fetch", "running", None);
+                if let Some(commit) = fetch_base(root, remote, &preparation.base_ref).await {
+                    start_ref = commit;
+                    base_ref_name = format!("{remote}/{}", preparation.base_ref);
+                }
+                tracker.stage_status(thread_id, "fetch", "done", None);
+            }
+            None => {
+                tracker.stage_status(thread_id, "fetch", "skipped", None);
+            }
+        }
         if let Some(task_plan) = &task_plan {
-            // Each repository is fetched as its worktree is made.
-            tracker.stage_status(thread_id, "fetch", "skipped", None);
             tracker.stage_status(thread_id, "checkout", "running", None);
             let settings = state.settings.internal().unwrap_or_default();
             let parent = crate::local_services::vcs::worktrees_parent(
@@ -570,6 +590,7 @@ async fn run(
                 preparation.branch.is_none(),
                 &preparation.base_ref,
                 preparation.start_from_origin,
+                (&start_ref, &base_ref_name),
                 &parent,
                 settings["worktreeSubmodules"].as_str(),
             )
@@ -577,27 +598,6 @@ async fn run(
             crate::task_folders::put(&state.local.data_dir, &folder)
                 .map_err(|e| format!("Could not record the task folder: {e}"))?;
             return Ok::<_, String>((folder.project_path, branch));
-        }
-        // A base taken from its remote is fetched first (`fetchWorktreeBaseCommit`).
-        let mut start_ref = preparation.base_ref.clone();
-        let mut base_ref_name = preparation.base_ref.clone();
-        let remote = if preparation.start_from_origin {
-            base_remote(root, &preparation.base_ref).await
-        } else {
-            None
-        };
-        match &remote {
-            Some(remote) => {
-                tracker.stage_status(thread_id, "fetch", "running", None);
-                if let Some(commit) = fetch_base(root, remote, &preparation.base_ref).await {
-                    start_ref = commit;
-                    base_ref_name = format!("{remote}/{}", preparation.base_ref);
-                }
-                tracker.stage_status(thread_id, "fetch", "done", None);
-            }
-            None => {
-                tracker.stage_status(thread_id, "fetch", "skipped", None);
-            }
         }
         let mut branch_name = branch_name.clone();
         // An existing branch at one of its parents blocks a nested name.

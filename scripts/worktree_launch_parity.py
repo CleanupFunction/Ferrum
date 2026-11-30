@@ -20,6 +20,9 @@ Flows:
   folder `workspace.taskFolder` names (its repositories sorted), and its layout: links to the
   project's other entries, and each repository a worktree on `feature`.
 - task folder with one repository: the same with `repositories: [a]`: the others are absent.
+- task folder in a repository: the project folder is itself a repository (its nested
+  repositories `a` and `services/api` untracked in it): the folder is the project's own
+  worktree on `feature`, with the nested repositories' worktrees inside.
 """
 import argparse
 from contextlib import ExitStack
@@ -210,7 +213,29 @@ def task_folder_selected(server, root, log, tmp):
                                                 "repositories": [{"path": str(folder_path)}]})
 
 
+def task_folder_in_repository(server, root, log, tmp):
+    folder = root / "projects" / "monorepo"
+    repository(folder, files=("README.md", "AGENTS.md"))
+    for name in ("a", "services/api"):
+        repository(folder / name)
+    (folder / "scratch.txt").write_text("untracked\n")
+    record = launch_in(server, root, log, folder, {"type": "worktree", "baseRef": "main", "branch": "feature"})
+    path = record["thread"]["worktreePath"]
+    found = server.rpc("workspace.taskFolder", {"worktreePath": path or ""}).get("value", {})
+    task = found.get("taskFolder")
+    if isinstance(task, dict):
+        task = {**task, "repositories": sorted(task.get("repositories", []), key=lambda r: r["worktreePath"])}
+    record["task folder"] = task
+    record["task folder layout"] = layout(path) if path else None
+    record["project worktrees"] = sorted(
+        line.split(" ", 1)[1].replace(str(root), "<root>")
+        for line in git("-C", str(folder), "worktree", "list", "--porcelain").splitlines()
+        if line.startswith("branch "))
+    return record
+
+
 FLOWS = (("single repository", single_repository),
+         ("task folder in a repository", task_folder_in_repository),
          ("task folder", task_folder),
          ("task folder with one repository", task_folder_selected),
          ("existing branch", existing_branch),
