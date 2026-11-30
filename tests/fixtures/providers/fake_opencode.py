@@ -21,7 +21,9 @@ place of a list, {"sequence": [[event, ...], ...]} sends each list for one
 request in turn (an OpenCode 1.x turn's events, prompt by prompt), the last
 one repeating, and an event {"sleep": seconds} pauses the stream. Text
 "{{body.<field>}}" in an event becomes that field of the request's JSON body
-(the message id T3 gave a prompt). A route with "status": 204 answers with no
+(the message id T3 gave a prompt). With "serve": {"persist": true}, each sequence's position
+is kept in FAKE_PROVIDER_LOG.fake-opencode-state, so an `opencode serve` started again after a
+server restart continues each sequence. A route with "status": 204 answers with no
 body. Every launch appends its arguments to
 FAKE_PROVIDER_LOG.args (with the port replaced by PORT), and every request
 `METHOD /path` to one of OpenCode's routes (plus " basic" when it carries
@@ -78,6 +80,24 @@ OPENCODE_PATH = re.compile(r"^/(?:api/|global/|provider$|agent$|skill$|command$)
 
 # How many requests to each route sent their events ("sequence" event lists).
 event_lists = {}
+# With "serve": {"persist": true}, how far each sequence got outlives this process: a server
+# restarted on the same home starts a new `opencode serve`, which takes up each sequence where the
+# last one stopped (as the real OpenCode keeps its sessions), not from the start.
+STATE = (log + ".fake-opencode-state") if log and serve.get("persist") else None
+if STATE and os.path.exists(STATE):
+    with open(STATE) as saved:
+        _state = json.load(saved)
+    served.update(_state.get("served", {}))
+    event_lists.update(_state.get("eventLists", {}))
+
+
+def save_state():
+    if STATE:
+        with open(STATE + ".tmp", "w") as out:
+            json.dump({"served": served, "eventLists": event_lists}, out)
+        os.replace(STATE + ".tmp", STATE)
+
+
 PLACEHOLDER = re.compile(r"\{\{body\.([A-Za-z0-9_]+)\}\}")
 
 
@@ -135,6 +155,7 @@ class Handler(BaseHTTPRequestHandler):
         if "sequence" in route:
             count = served.get(key, 0)
             served[key] = count + 1
+            save_state()
             route = route["sequence"][min(count, len(route["sequence"]) - 1)]
         time.sleep(route.get("sleep", 0))
         status = route.get("status", 200)
@@ -152,6 +173,7 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(events, dict):
             count = event_lists.get(key, 0)
             event_lists[key] = count + 1
+            save_state()
             lists = events.get("sequence") or [[]]
             events = lists[min(count, len(lists) - 1)]
         try:

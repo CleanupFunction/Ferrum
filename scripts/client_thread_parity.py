@@ -698,6 +698,11 @@ PROVIDER_SCENARIOS = [
     # The turn after a Stop starts a new process, which loads the thread's session.
     {"name": "grok stop then resume", "instance": "grok", "enable": "grok", "model": "grok-build",
      "scenario": "grok_stop_resume.json", "interrupt": "command", "followUp": "Now append a line"},
+    # OpenCode 1.x after a server restart: the fake `opencode serve` keeps its sessions and event
+    # sequences (`serve.persist`), and the follow-up turn resumes ses_1 in its own directory.
+    {"name": "opencode restart idle", "instance": "opencode", "enable": "opencode",
+     "model": "anthropic/claude-opus-5-5", "scenario": "opencode_restart.json",
+     "restart": {"after": "settled", "followUp": "Now append a line"}},
     # After a server restart a new turn's process loads the thread's session (no session/new), with
     # the plain item ids of a session that server did not create.
     {"name": "grok restart idle", "instance": "grok", "enable": "grok", "model": "grok-build",
