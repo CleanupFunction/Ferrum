@@ -909,3 +909,45 @@ impl VcsService {
         }
     }
 }
+
+/// A worktree of the repository at `cwd` made at `path`, on a new branch `branch` started at
+/// `start` (a task folder's repository, as the reference's `TaskFolders` makes it with its Git
+/// driver), recording `base` as the branch's base.
+pub(crate) async fn create_worktree_at(
+    cwd: &str,
+    start: &str,
+    branch: &str,
+    base: &str,
+    path: &str,
+    submodules: Option<&str>,
+) -> Result<(), Value> {
+    safe_ref(cwd, "createWorktree", start)?;
+    safe_ref(cwd, "createWorktree", branch)?;
+    let common = checked(
+        cwd,
+        "createWorktree",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        "Failed to resolve Git directory.",
+    )
+    .await?;
+    let common = std::fs::canonicalize(&common).unwrap_or_else(|_| common.into());
+    worktree::create(cwd, start, Some(branch), path, &common, submodules).await?;
+    record_worktree_base(cwd, branch, base).await;
+    Ok(())
+}
+
+/// Removes the worktree at `path` of the repository at `cwd` (`git worktree remove`).
+pub(crate) async fn remove_worktree(cwd: &str, path: &str, force: bool) -> Reply {
+    removal::remove(cwd, path, force).await
+}
+
+/// The folder new worktrees go in: the `worktreesDirectory` setting, else `<base>/worktrees`.
+pub(crate) fn worktrees_parent(state_dir: &std::path::Path, setting: &str) -> std::path::PathBuf {
+    if setting.is_empty() {
+        super::base_directory(state_dir).join("worktrees")
+    } else {
+        lexical_path(&std::path::PathBuf::from(
+            crate::provider_status::expand_home(setting),
+        ))
+    }
+}
