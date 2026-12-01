@@ -15,6 +15,10 @@ Flows:
 - submodule: the project holds a submodule at `modules/sub` (added with `git submodule add`
   from a repository outside it), and the turn edits the submodule's `README.md`. The
   submodule gets a scope; the root keeps its gitlink.
+- checked out in a task folder: a project repository holds repositories `a` and `b`; the
+  thread is launched in a task folder with `a` only. Its turn clones `b` where the task folder
+  would have put it, inside the thread's folder (`checkedOutSince`), and edits `README.md` in
+  both: each gets a scope.
 
 Compared after the run settles (from the thread's projection):
 - `checkpointScopes`: every field. Times and ids are masked; the id keeps its form.
@@ -87,10 +91,10 @@ def wait_settled(server, seconds=60):
         time.sleep(0.25)
 
 
-def scenario(tmp, name, files):
+def scenario(tmp, name, turn):
     steps = json.loads((FIXTURES / "codex_turn.json").read_text())
     at = next(i for i, step in enumerate(steps["steps"]) if step.get("expect") == "turn/start")
-    steps["steps"].insert(at + 1, {"writeFiles": files})
+    steps["steps"][at + 1:at + 1] = turn
     path = tmp / f"{name}.json"
     path.write_text(json.dumps(steps))
     return path
@@ -132,7 +136,7 @@ def at_capture(events):
     return events[start:]
 
 
-def observe(server, root, folder):
+def observe(server, root, folder, strategy=None):
     status, _, _ = http(server.url, "POST", "/api/projects/mutate", encode({
         "type": "project.create", "commandId": "create-project", "projectId": PROJECT,
         "title": "Scopes", "workspaceRoot": str(folder)}),
@@ -140,7 +144,7 @@ def observe(server, root, folder):
     launched = server.rpc("orchestration.launchThread", {
         "commandId": "launch", "threadId": THREAD, "projectId": PROJECT, "title": "Scopes",
         "modelSelection": {"instanceId": "codex", "model": "fixture"}, "runtimeMode": "full-access",
-        "interactionMode": "default", "workspaceStrategy": {"type": "root"},
+        "interactionMode": "default", "workspaceStrategy": strategy or {"type": "root"},
         "initialMessage": {"text": "Edit both", "attachments": []}})
     # The thread exists once launched; its capture comes after the turn, well after this.
     events, stop = [], threading.Event()
@@ -199,9 +203,36 @@ def submodule(server, root, tmp):
     return observe(server, root, folder)
 
 
-FLOWS = (("clone in the project", clone_in_project, {"README.md": "# project\n", "vendor/lib/README.md": "# clone\n"}),
-         ("untouched clone", untouched_clone, {"README.md": "# project\n"}),
-         ("submodule", submodule, {"modules/sub/README.md": "# submodule\n"}))
+def project_with_repositories(root):
+    """A project folder that is a repository itself, holding repositories `a` and `b` (untracked
+    in it): its task folder is the project's worktree, with `a`'s worktree inside."""
+    folder = root / "projects" / "workspace"
+    repository(folder)
+    for name in ("a", "b"):
+        repository(folder / name)
+    return folder
+
+
+def checked_out_in_task_folder(server, root, tmp):
+    folder = project_with_repositories(root)
+    return observe(server, root, folder, {"type": "worktree", "baseRef": "HEAD", "branch": "feature",
+                                          "repositories": [{"path": str(folder / "a")}]})
+
+
+def in_project(files):
+    """A turn that writes `files` (relative to the project folder `projects/app`)."""
+    return lambda project: [{"writeFiles": {str(project / "app" / name): text for name, text in files.items()}}]
+
+
+FLOWS = (("clone in the project", clone_in_project,
+          in_project({"README.md": "# project\n", "vendor/lib/README.md": "# clone\n"})),
+         ("untouched clone", untouched_clone, in_project({"README.md": "# project\n"})),
+         ("submodule", submodule, in_project({"modules/sub/README.md": "# submodule\n"})),
+         # The thread's task folder has `a` only; the turn checks `b` out where the task folder
+         # would have put it, inside the thread's folder, and edits both.
+         ("checked out in a task folder", checked_out_in_task_folder,
+          lambda project: [{"git": ["clone", "-q", str(project / "workspace" / "b"), "b"]},
+                           {"writeFiles": {"a/README.md": "# a\n", "b/README.md": "# b\n"}}]))
 
 
 def mask(value, tmp):
@@ -211,17 +242,18 @@ def mask(value, tmp):
         once = quote(home, safe="-_.!~*'()")
         text = text.replace(quote(once, safe="-_.!~*'()"), "<home>").replace(once, "<home>").replace(home, "<home>")
     text = re.sub(r"<home>(%2F|%252F)[a-z0-9-]+", r"<home>\1<flow>", text)
+    # A task folder's name ends with a hash of its server's own project path.
+    text = re.sub(r"(feature-)[0-9a-f]{16}", r"\1<hash>", text)
     text = re.sub(r"<home>/[a-z0-9-]+/", "<home>/<flow>/", text)
     return json.loads(TIME.sub("<time>", UUID.sub("<uuid>", text)))
 
 
-def start(stack, side, flow, command, tmp, files):
+def start(stack, side, flow, command, tmp, turn):
     fake_bin = tmp / f"{side}-{flow}-bin"
     write_fake_clis(fake_bin, {"codex"})
     log = tmp / f"{side}-{flow}-provider.log"
     env = {**GIT_ISOLATION, "FAKE_PROVIDER_CLI": str(FIXTURES / "fake_cli.py"), "FAKE_PROVIDER_LOG": str(log),
-           "FAKE_PROVIDER_SCENARIO": str(scenario(tmp, f"{side}-{flow}", {
-               str(tmp / side / flow / "projects" / "app" / name): text for name, text in files.items()})),
+           "FAKE_PROVIDER_SCENARIO": str(scenario(tmp, f"{side}-{flow}", turn(tmp / side / flow / "projects"))),
            "PATH": os.pathsep.join([str(fake_bin), path_without(PROVIDER_CLIS | RELAY_TOOLS, tmp / f"{side}-{flow}-hidden")])}
     root = tmp / side / flow
     return Server(stack, command, root, secrets.token_urlsafe(32), secrets.token_bytes(32), env), root
@@ -239,9 +271,9 @@ def main():
         GIT_ISOLATION.update(isolated_git_env(tmp / "git"))
         for side, command in (("original", args.original_command), ("rust", args.rust_command)):
             record = {}
-            for flow, run, files in FLOWS:
+            for flow, run, turn in FLOWS:
                 with ExitStack() as stack:
-                    server, root = start(stack, side, flow.replace(" ", "-"), command, tmp, files)
+                    server, root = start(stack, side, flow.replace(" ", "-"), command, tmp, turn)
                     record.update({f"{flow}: {name}": value for name, value in run(server, root, tmp).items()})
             results[side] = mask(record, tmp)
     if args.dump:

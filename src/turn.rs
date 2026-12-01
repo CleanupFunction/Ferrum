@@ -292,6 +292,7 @@ pub(crate) async fn launch<H: TurnHost>(
         }
     }
     let cwd = spec.cwd.clone();
+    thread_start_baseline(&*host, &run.thread_id, &cwd).await;
     let repositories = repository_baselines(&*host, &run.thread_id).await;
     let result = match host.workspace().start_tracked_turn(spec, cancel).await {
         Ok(turn) => {
@@ -380,6 +381,45 @@ fn others(repositories: &[crate::workspace::CheckpointRepository], cwd: &str) ->
         .collect()
 }
 
+/// The thread's starting point (turn 0), when its first message could not capture it: a
+/// worktree launch prepares its folder when the run starts, after the message was dispatched.
+/// The reference has it by the time it captures the run (`materializeBaseline(0)`).
+async fn thread_start_baseline<H: TurnHost>(host: &H, thread_id: &str, cwd: &str) {
+    let missing = host
+        .store
+        .read()
+        .await
+        .threads
+        .get(thread_id)
+        .is_some_and(|thread| thread.checkpoints.is_empty());
+    if !missing || cwd.is_empty() {
+        return;
+    }
+    let nested: Vec<String> = checkpoint_repositories(host, host.workspace(), thread_id)
+        .await
+        .into_iter()
+        .map(|repository| repository.cwd)
+        .collect();
+    if let Some(tree) = host
+        .workspace()
+        .capture_git_tree_excluding(cwd, &nested)
+        .await
+    {
+        let _ = host
+            .commit(Event::CheckpointCaptured {
+                thread_id: thread_id.to_owned(),
+                checkpoint: crate::CheckpointRecord {
+                    turn_count: 0,
+                    tree,
+                    cwd: cwd.to_owned(),
+                    captured_at: crate::now(),
+                    ready: true,
+                },
+            })
+            .await;
+    }
+}
+
 /// Each repository the thread checkpoints, captured as the run starts
 /// (`captureRepositoryBaselines`).
 async fn repository_baselines<H: TurnHost>(host: &H, thread_id: &str) -> Vec<RepositoryBaseline> {
@@ -400,14 +440,23 @@ async fn repository_baselines<H: TurnHost>(host: &H, thread_id: &str) -> Vec<Rep
 
 /// Records each repository the run changed (`captureRepository`): its baseline, unless one is
 /// recorded at the previous ordinal already, and what the run left. A repository whose content
-/// is unchanged, or whose only change lists no file, records nothing.
+/// is unchanged, or whose only change lists no file, records nothing. Returns every repository
+/// the thread reaches now (those the run started with, then those found since).
 async fn capture_repositories<H: TurnHost>(
     host: &H,
     thread_id: &str,
     turn_count: u64,
     baselines: &[RepositoryBaseline],
-) {
-    let repositories: Vec<_> = baselines.iter().map(|b| b.repository.clone()).collect();
+) -> Vec<crate::workspace::CheckpointRepository> {
+    // The repositories the thread reaches now: one an agent checked out during the run is
+    // among them, without a baseline (`repositoryScopes` at capture).
+    let now = checkpoint_repositories(host, host.workspace(), thread_id).await;
+    let mut repositories: Vec<_> = baselines.iter().map(|b| b.repository.clone()).collect();
+    let found: Vec<_> = now
+        .into_iter()
+        .filter(|repository| !repositories.iter().any(|known| known.cwd == repository.cwd))
+        .collect();
+    repositories.extend(found.iter().cloned());
     for baseline in baselines {
         let Some(start) = &baseline.tree else {
             continue;
@@ -453,6 +502,7 @@ async fn capture_repositories<H: TurnHost>(
                     ordinal,
                     run_ordinal: turn_count,
                     baseline,
+                    missing: false,
                     tree: tree.to_owned(),
                     files,
                     captured_at: crate::now(),
@@ -463,6 +513,60 @@ async fn capture_repositories<H: TurnHost>(
             let _ = host.commit(record(previous, true, start, Vec::new())).await;
         }
         let _ = host.commit(record(turn_count, false, &after, files)).await;
+    }
+    // After the ones the run started with, as the reference lists them.
+    capture_found_repositories(host, thread_id, turn_count, &found, &repositories).await;
+    repositories
+}
+
+/// Records each repository found during the run (`captureRepository` without a baseline) that
+/// holds something uncommitted: a baseline whose state is unknown (`missing`), then what the run
+/// left, which lists no files since there is nothing to compare it with. A clean one records
+/// nothing: how the turn started is unknown, and nothing is uncommitted.
+async fn capture_found_repositories<H: TurnHost>(
+    host: &H,
+    thread_id: &str,
+    turn_count: u64,
+    found: &[crate::workspace::CheckpointRepository],
+    repositories: &[crate::workspace::CheckpointRepository],
+) {
+    for repository in found {
+        let Some(after) = host
+            .workspace()
+            .capture_git_tree_excluding(&repository.cwd, &others(repositories, &repository.cwd))
+            .await
+        else {
+            continue;
+        };
+        if host
+            .workspace()
+            .tree_changes(&repository.cwd, "HEAD", &after)
+            .await
+            .is_empty()
+        {
+            continue;
+        }
+        let record = |ordinal: u64, baseline: bool, missing: bool, tree: &str| {
+            Event::RepositoryCheckpointCaptured {
+                thread_id: thread_id.to_owned(),
+                checkpoint: crate::RepositoryCheckpoint {
+                    repository_path: repository.repository_path.clone(),
+                    cwd: repository.cwd.clone(),
+                    label: repository.label.clone(),
+                    ordinal,
+                    run_ordinal: turn_count,
+                    baseline,
+                    missing,
+                    tree: tree.to_owned(),
+                    files: Vec::new(),
+                    captured_at: crate::now(),
+                },
+            }
+        };
+        let _ = host
+            .commit(record(turn_count.saturating_sub(1), true, true, ""))
+            .await;
+        let _ = host.commit(record(turn_count, false, false, &after)).await;
     }
 }
 
@@ -1492,11 +1596,14 @@ async fn record<H: TurnHost>(
         if let Some(turn_count) = turn_count {
             // Each nested repository the run changed first, then the root without them
             // (the reference commits the root's records last).
-            capture_repositories(host, &thread_id, turn_count, &repositories).await;
-            let nested: Vec<String> = repositories
-                .iter()
-                .map(|baseline| baseline.repository.cwd.clone())
-                .collect();
+            // The root leaves out every repository the thread reaches now, one an agent
+            // checked out during the run included.
+            let nested: Vec<String> =
+                capture_repositories(host, &thread_id, turn_count, &repositories)
+                    .await
+                    .into_iter()
+                    .map(|repository| repository.cwd)
+                    .collect();
             if let Some(tree) = host
                 .workspace()
                 .capture_git_tree_excluding(&cwd, &nested)

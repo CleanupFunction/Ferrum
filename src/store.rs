@@ -263,6 +263,10 @@ pub struct RepositoryCheckpoint {
     /// The state the run started from (no run of its own).
     #[serde(default)]
     pub baseline: bool,
+    /// A baseline whose state is unknown (`status: "missing"`): the repository appeared during
+    /// the run, so there is no tree to start from.
+    #[serde(default)]
+    pub missing: bool,
     pub tree: String,
     #[serde(default)]
     pub files: Vec<serde_json::Value>,
