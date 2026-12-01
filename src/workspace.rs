@@ -302,6 +302,18 @@ pub trait Workspace: MaybeSendSync {
         let _ = (cwd, tree, nested);
         boxed_future(async { Err("This workspace cannot restore checkpoint files.".to_owned()) })
     }
+    /// Rewinds the provider thread a turn of `spec` would resume by its last `num_turns` turns
+    /// (`rollbackThread`). A workspace that cannot refuses.
+    fn rollback_provider_thread<'a>(
+        &'a self,
+        spec: TurnSpec,
+        num_turns: u32,
+    ) -> WorkspaceFuture<'a, Result<(), String>> {
+        let _ = (spec, num_turns);
+        boxed_future(async {
+            Err("This workspace cannot roll back provider conversations.".to_owned())
+        })
+    }
     /// The repositories a thread checkpoints besides its own folder (`WorkspaceFolders.
     /// forThread`): a task folder's worktrees when `worktree_path` lies in one, none for another
     /// worktree, and for a thread in its project folder the Git folders the project holds and

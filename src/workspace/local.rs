@@ -295,6 +295,13 @@ impl Workspace for LocalWorkspace {
             .shutdown(std::time::Duration::from_secs(6))
             .boxed()
     }
+    fn rollback_provider_thread<'a>(
+        &'a self,
+        spec: TurnSpec,
+        num_turns: u32,
+    ) -> WorkspaceFuture<'a, Result<(), String>> {
+        crate::local_services::provider_turns::rollback(&self.providers, spec, num_turns).boxed()
+    }
     fn provider_models<'a>(
         &'a self,
         spec: TurnSpec,
