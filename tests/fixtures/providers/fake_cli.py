@@ -630,9 +630,13 @@ while index < len(steps) or resumes:
         with open(os.path.join(folder, f"agent-{spec['agent']}.jsonl"), "a") as handle:
             handle.write("".join(json.dumps(fill(line)) + "\n" for line in spec["lines"]))
     elif "writeFiles" in step:
-        # Files the turn changes: absolute, or relative to the folder it runs in.
+        # Files the turn changes: absolute, or relative to the folder the server named for the
+        # turn (its `turn/start` or `thread/start` `cwd`), else the one it runs in.
+        base = next((params["cwd"] for params in (
+            last_by_method.get(method, {}).get("params") for method in ("turn/start", "thread/start"))
+            if isinstance(params, dict) and isinstance(params.get("cwd"), str)), os.getcwd())
         for relative, content in step["writeFiles"].items():
-            target = os.path.join(os.getcwd(), relative)
+            target = os.path.join(base, relative)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "w") as handle:
                 handle.write(content)

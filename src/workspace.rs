@@ -21,6 +21,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 mod local;
 #[cfg(feature = "native")]
 pub use local::LocalWorkspace;
+#[cfg(feature = "native")]
+pub(crate) use local::GIT_INDEX_LOCKED;
 pub mod attachment_prompt;
 #[cfg(test)]
 pub(crate) mod fake_agentd;
@@ -284,6 +286,21 @@ pub trait Workspace: MaybeSendSync {
     ) -> WorkspaceFuture<'a, Option<String>> {
         let _ = nested;
         self.capture_git_tree(cwd)
+    }
+    /// Puts `cwd`'s working tree back to the checkpoint `tree` (a tree id, or a name that
+    /// resolves to one), leaving out the repositories at `nested` as the capture did
+    /// (`restoreCheckpoint`). HEAD and the branch do not move; the index ends equal to HEAD.
+    /// Files the checkpoint lacks are removed, ignored ones stay. On failure the folder is put
+    /// back as it was, and the error is Git's detail. A workspace that cannot restore files
+    /// refuses.
+    fn restore_git_tree<'a>(
+        &'a self,
+        cwd: &'a str,
+        tree: &'a str,
+        nested: &'a [String],
+    ) -> WorkspaceFuture<'a, Result<(), String>> {
+        let _ = (cwd, tree, nested);
+        boxed_future(async { Err("This workspace cannot restore checkpoint files.".to_owned()) })
     }
     /// The repositories a thread checkpoints besides its own folder (`WorkspaceFolders.
     /// forThread`): a task folder's worktrees when `worktree_path` lies in one, none for another
