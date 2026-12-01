@@ -107,6 +107,7 @@ case "$shard" in
     run python3 scripts/workspace_folders_parity.py "${both[@]}"
     run python3 scripts/checkpoint_scopes_parity.py "${both[@]}"
     run python3 scripts/checkpoint_rollback_parity.py "${both[@]}"
+    run python3 scripts/checkpoint_rewind_parity.py "${both[@]}"
     run python3 scripts/bitbucket_pull_requests_parity.py "${both[@]}"
     run python3 scripts/bitbucket_settings_parity.py "${both[@]}"
     run python3 scripts/bitbucket_pull_request_parity.py "${both[@]}"

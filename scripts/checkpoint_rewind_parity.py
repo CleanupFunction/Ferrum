@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Rolling a conversation back to an earlier turn (`checkpoint.rollback`), on the reference and on
+the Rust server.
+
+A thread is launched in a new worktree of a project repository, and two fake Codex turns run in
+it: the first writes `one.txt`, the second `two.txt`. The thread is then rolled back to the
+first turn's checkpoint. The later turn is undone: its run becomes `rolled_back`, its checkpoint
+`stale`, the provider thread's last run is the first again, and its turn items leave the
+visible timeline. With files restored, `two.txt` is gone again.
+
+Flows:
+- rewind to turn 1: `restoreFiles` omitted.
+- rewind to turn 1 without files: `restoreFiles: false`: the files stay.
+
+Compared after the rollback settles: the dispatch reply, the files in the worktree, the runs'
+statuses, the checkpoints' statuses (from the first turn's on; a worktree thread's thread-start
+baseline is a separate gap), the active provider thread's `lastRunOrdinal`, the runs whose items
+the served timeline keeps, and the thread's rollback fields. All data is fake: temporary homes,
+local repositories and a fake CLI.
+"""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+from urllib.parse import quote
+
+from client_thread_parity import FIXTURES, GIT_ISOLATION, write_fake_clis
+from link_request_parity import TIME, UUID, Server
+from parity_harness import PROVIDER_CLIS, RELAY_TOOLS, encode, http, isolated_git_env, path_without
+
+PROJECT = "project:rewind"
+THREAD = "thread:rewind"
+TURN_FILES = ({"one.txt": "first turn\n"}, {"two.txt": "second turn\n"})
+
+
+def git(*args):
+    return subprocess.run(["git", *args], env={**os.environ, **GIT_ISOLATION},  # parity-env: git, not a T3 server
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def project_repository(folder):
+    folder.mkdir(parents=True)
+    git("init", "-qb", "main", str(folder))
+    (folder / "README.md").write_text("committed\n")
+    git("-C", str(folder), "add", ".")
+    git("-C", str(folder), "-c", "user.email=test@example.test", "-c", "user.name=Parity", "commit", "-qm", "Fixture")
+
+
+def projection(server):
+    return server.rpc("orchestration.getThreadProjection", {"threadId": THREAD}).get("value", {})
+
+
+def wait_for(server, done, seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        current = projection(server)
+        if done(current) or time.monotonic() > deadline:
+            return current
+        time.sleep(0.25)
+
+
+def settled_with(count):
+    def done(current):
+        runs = current.get("runs", [])
+        return len(runs) == count and all(
+            r.get("status") not in ("preparing", "starting", "running", "waiting", "queued") for r in runs) \
+            and any(c.get("appRunOrdinal") == count for c in current.get("checkpoints", []))
+    return done
+
+
+def files(folder):
+    return {str(path.relative_to(folder)): path.read_text() for path in sorted(Path(folder).rglob("*"))
+            if path.is_file() and ".git" not in path.relative_to(folder).parts}
+
+
+def summary(current):
+    thread = current.get("thread", {})
+    runs = {run.get("id"): run.get("ordinal") for run in current.get("runs", [])}
+    active = thread.get("activeProviderThreadId")
+    return {
+        "runs": [(run.get("ordinal"), run.get("status")) for run in current.get("runs", [])],
+        "checkpoints": [(c.get("ordinalWithinScope"), c.get("status")) for c in current.get("checkpoints", [])
+                        if (c.get("ordinalWithinScope") or 0) >= 1],
+        "lastRunOrdinal": [p.get("lastRunOrdinal") for p in current.get("providerThreads", []) if p.get("id") == active],
+        # The timeline a client draws: the served turn items, by the run they belong to.
+        "turn item runs": sorted({runs.get(item.get("runId")) for item in current.get("turnItems", [])
+                                  if item.get("runId") in runs}),
+        "visibleTurnItems": "visibleTurnItems" in current,
+        "rollbackFailure": thread.get("rollbackFailure"),
+        "rollbackUnrestored": thread.get("rollbackUnrestored", "<absent>"),
+    }
+
+
+def flow(server, root, restore_files):
+    folder = root / "projects" / "app"
+    project_repository(folder)
+    http(server.url, "POST", "/api/projects/mutate", encode({
+        "type": "project.create", "commandId": "create-project", "projectId": PROJECT,
+        "title": "Rewind", "workspaceRoot": str(folder)}),
+        {"Cookie": server.cookie, "Content-Type": "application/json"})
+    launched = server.rpc("orchestration.launchThread", {
+        "commandId": "launch", "threadId": THREAD, "projectId": PROJECT, "title": "Rewind",
+        "modelSelection": {"instanceId": "codex", "model": "fixture"}, "runtimeMode": "full-access",
+        "interactionMode": "default", "workspaceStrategy": {"type": "worktree", "baseRef": "main", "branch": "feature"},
+        "initialMessage": {"text": "First turn", "attachments": []}})
+    wait_for(server, settled_with(1), 60)
+    server.rpc("orchestration.dispatchCommand", {
+        "type": "message.dispatch", "commandId": "second-message", "threadId": THREAD,
+        "messageId": "message:second", "text": "Second turn", "attachments": [],
+        "createdBy": "user", "creationSource": "web", "dispatchMode": {"type": "start_immediately"}})
+    current = wait_for(server, settled_with(2), 60)
+    worktree = Path(current.get("thread", {}).get("worktreePath") or folder)
+    record = {"launch": launched.get("_tag"), "before the rollback": {"files": files(worktree), **summary(current)}}
+    target = next((c for c in current.get("checkpoints", []) if c.get("appRunOrdinal") == 1), {})
+    command = {"type": "checkpoint.rollback", "commandId": "rollback-1", "threadId": THREAD,
+               "scopeId": target.get("scopeId"), "checkpointId": target.get("id")}
+    if restore_files is not None:
+        command["restoreFiles"] = restore_files
+    reply = server.rpc("orchestration.dispatchCommand", command)
+    record["dispatch"] = {"_tag": reply.get("_tag"), "cause": reply.get("cause") if reply.get("_tag") != "Success" else None}
+    final = wait_for(server, lambda p: any(r.get("status") == "rolled_back" for r in p.get("runs", []))
+                     or (p.get("thread") or {}).get("rollbackFailure"), 15)
+    time.sleep(0.5)
+    final = projection(server)
+    record["after the rollback"] = {"files": files(worktree), **summary(final)}
+    return record
+
+
+def rewind(server, root):
+    return flow(server, root, None)
+
+
+def rewind_without_files(server, root):
+    return flow(server, root, False)
+
+
+FLOWS = (("rewind to turn 1", rewind), ("rewind to turn 1 without files", rewind_without_files))
+
+
+def scenario(tmp, name):
+    steps = json.loads((FIXTURES / "codex_two_turns_rollback.json").read_text())
+    starts = [i for i, step in enumerate(steps["steps"]) if step.get("expect") == "turn/start"]
+    for at, written in reversed(list(zip(starts, TURN_FILES))):
+        steps["steps"].insert(at + 1, {"writeFiles": written})
+    path = tmp / f"{name}.json"
+    path.write_text(json.dumps(steps))
+    return path
+
+
+def mask(value, tmp):
+    text = json.dumps(value, sort_keys=True)
+    for side in ("original", "rust"):
+        home = f"{tmp}/{side}"
+        once = quote(home, safe="-_.!~*'()")
+        text = text.replace(quote(once, safe="-_.!~*'()"), "<home>").replace(once, "<home>").replace(home, "<home>")
+    return json.loads(TIME.sub("<time>", UUID.sub("<uuid>", text)))
+
+
+def start(stack, side, name, command, tmp):
+    fake_bin = tmp / f"{side}-{name}-bin"
+    write_fake_clis(fake_bin, {"codex"})
+    log = tmp / f"{side}-{name}-provider.log"
+    env = {**GIT_ISOLATION, "FAKE_PROVIDER_CLI": str(FIXTURES / "fake_cli.py"), "FAKE_PROVIDER_LOG": str(log),
+           "FAKE_PROVIDER_SCENARIO": str(scenario(tmp, f"{side}-{name}")),
+           "PATH": os.pathsep.join([str(fake_bin), path_without(PROVIDER_CLIS | RELAY_TOOLS, tmp / f"{side}-{name}-hidden")])}
+    root = tmp / side / name
+    return Server(stack, command, root, secrets.token_urlsafe(32), secrets.token_bytes(32), env), root
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original-command", required=True)
+    parser.add_argument("--rust-command", required=True)
+    parser.add_argument("--dump", type=Path, help="write both servers' answers here as JSON")
+    args = parser.parse_args()
+    results = {}
+    with TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        GIT_ISOLATION.update(isolated_git_env(tmp / "git"))
+        for side, command in (("original", args.original_command), ("rust", args.rust_command)):
+            record = {}
+            for name, run in FLOWS:
+                with ExitStack() as stack:
+                    server, root = start(stack, side, name.replace(" ", "-"), command, tmp)
+                    record.update({f"{name}: {key}": value for key, value in run(server, root).items()})
+            results[side] = mask(record, tmp)
+    if args.dump:
+        args.dump.write_text(json.dumps(results, indent=1, sort_keys=True))
+    failures = 0
+    original, rust = results["original"], results["rust"]
+    for name in original:
+        same = original[name] == rust.get(name)
+        failures += not same
+        print(f"{'PASS' if same else 'FAIL'} {name}")
+        if not same:
+            print(f"  original {json.dumps(original[name])[:2500]}\n  rust     {json.dumps(rust.get(name))[:2500]}")
+    print(f"{len(original) - failures}/{len(original)} conversation rewind checks matched across the reference and the Rust server")
+    return int(failures != 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
