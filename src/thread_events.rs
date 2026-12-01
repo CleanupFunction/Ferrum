@@ -591,15 +591,17 @@ impl Order {
                 Collection("contextHandoffs"),
             ],
             // A provider thread the run's completion changes comes first:
-            // the reference's run stores it before its checkpoint.
+            // the reference's run stores it before its checkpoint. A nested
+            // repository's scope, created with its first checkpoint, comes
+            // before that checkpoint, as the reference's capture writes it.
             Order::Checkpoint => &[
                 Collection("providerThreads"),
+                Collection("checkpointScopes"),
                 Collection("checkpoints"),
                 Items(Phase::All),
                 Collection("runs"),
                 Collection("attempts"),
                 LooseNodes,
-                Collection("checkpointScopes"),
                 LooseMessages,
                 Collection("providerSessions"),
                 Collection("providerTurns"),

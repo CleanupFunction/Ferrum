@@ -38,12 +38,15 @@ import re
 import secrets
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
 import time
 from urllib.parse import quote
 
+from websockets.sync.client import connect
+
 from client_thread_parity import FIXTURES, GIT_ISOLATION, write_fake_clis
 from link_request_parity import TIME, UUID, Server
-from parity_harness import PROVIDER_CLIS, RELAY_TOOLS, encode, http, isolated_git_env, path_without
+from parity_harness import PROVIDER_CLIS, RELAY_TOOLS, encode, http, isolated_git_env, path_without, recv_frame
 
 PROJECT = "project:scopes"
 THREAD = "thread:scopes"
@@ -76,8 +79,10 @@ def wait_settled(server, seconds=60):
     deadline = time.monotonic() + seconds
     while True:
         current = projection(server)
-        # The checkpoint lands after the run ends.
-        if (settled(current) and current.get("checkpoints")) or time.monotonic() > deadline:
+        # The checkpoint lands after the run ends: the root's last, after any repository's.
+        root = [c for c in current.get("checkpoints", []) if str(c.get("scopeId", "")).endswith(":name:root")
+                and c.get("ordinalWithinScope", 0) >= 1]
+        if (settled(current) and root) or time.monotonic() > deadline:
             return current
         time.sleep(0.25)
 
@@ -91,6 +96,42 @@ def scenario(tmp, name, files):
     return path
 
 
+def watch(server, events, stop):
+    """Each event `orchestration.subscribeThread` sends for the thread until `stop` is set, as
+    its type (with the scope's kind for a checkpoint scope)."""
+    with connect(server.url.replace("http", "ws", 1) + "/ws?orchestrationProtocol=2",
+                 additional_headers={"Cookie": server.cookie}, proxy=None, compression=None, max_size=None) as ws:
+        ws.send(encode({"_tag": "Request", "id": "thread", "tag": "orchestration.subscribeThread",
+                        "payload": {"threadId": THREAD}, "headers": []}).decode())
+        while not stop.is_set():
+            try:
+                frame = json.loads(recv_frame(ws, timeout=0.5))
+            except TimeoutError:
+                continue
+            if frame.get("_tag") == "Ping":
+                ws.send(encode({"_tag": "Pong"}).decode())
+            elif frame.get("_tag") == "Chunk":
+                ws.send(encode({"_tag": "Ack", "requestId": "thread"}).decode())
+                for value in frame["values"]:
+                    event = value.get("event") if value.get("kind") == "event" else None
+                    if event:
+                        payload = event.get("payload", {})
+                        kind = payload.get("kind") if event["type"] == "checkpoint-scope.created" else None
+                        if event["type"] == "checkpoint.captured":
+                            kind = "root" if str(payload.get("scopeId", "")).endswith(":name:root") else "repository"
+                        events.append(event["type"] + (f" {kind}" if kind else ""))
+            elif frame.get("_tag") == "Exit":
+                return
+
+
+def at_capture(events):
+    """The live events from the turn's capture on: from the first repository scope or checkpoint."""
+    start = next((i for i, event in enumerate(events)
+                  if event == "checkpoint-scope.created manual" or event.startswith("checkpoint.captured")),
+                 len(events))
+    return events[start:]
+
+
 def observe(server, root, folder):
     status, _, _ = http(server.url, "POST", "/api/projects/mutate", encode({
         "type": "project.create", "commandId": "create-project", "projectId": PROJECT,
@@ -101,10 +142,21 @@ def observe(server, root, folder):
         "modelSelection": {"instanceId": "codex", "model": "fixture"}, "runtimeMode": "full-access",
         "interactionMode": "default", "workspaceStrategy": {"type": "root"},
         "initialMessage": {"text": "Edit both", "attachments": []}})
+    # The thread exists once launched; its capture comes after the turn, well after this.
+    events, stop = [], threading.Event()
+    watcher = threading.Thread(target=watch, args=(server, events, stop), daemon=True)
+    watcher.start()
     final = wait_settled(server)
+    # Whatever the capture sends after the run settles has arrived by now.
+    time.sleep(1.5)
+    stop.set()
+    watcher.join(10)
     record = {"project created": status, "launch": launched.get("_tag"),
               "runs": [r.get("status") for r in final.get("runs", [])]}
     record["checkpointScopes"] = final.get("checkpointScopes")
+    # The order of the capture's live events: the reference writes a repository's scope before
+    # its checkpoints.
+    record["live at capture"] = at_capture(events)
     record["checkpoints"] = [
         {key: value for key, value in checkpoint.items()
          if key not in ("ref", "capturedAt") and not (key == "files" and checkpoint.get("scopeId", "").endswith(":name:root"))}
