@@ -53,6 +53,9 @@ pub(crate) trait CommandHost:
     /// Run a `thread-title.generate` effect in the background. Hosts that
     /// run no provider CLIs ignore it.
     fn generate_title(self: Arc<Self>, _effect: crate::title_generation::TitleEffect) {}
+    /// A rollback after its dispatch (the reference's `provider-thread.rollback` effect): the
+    /// files restored, then the conversation rewound. A host without it leaves both.
+    fn restore_checkpoint_files(self: Arc<Self>, _effect: CheckpointRestore) {}
     /// Refresh a newly linked pull request after its link command commits.
     /// Hosts without a provider service leave the link unsynchronized.
     fn sync_pull_request_link(self: Arc<Self>, _thread_id: String, _target: Value) {}
@@ -79,6 +82,110 @@ pub(crate) async fn dispatch_orchestration_command<H: CommandHost>(
     command: Value,
 ) -> Result<u64, Value> {
     dispatch_command(state, command, None).await
+}
+
+/// A rollback after its dispatch, for the rollback `request_id`: `thread_id`'s folder `cwd`
+/// back to the checkpoint `tree` when files are restored, then the runs after `target` undone.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckpointRestore {
+    pub(crate) thread_id: String,
+    pub(crate) request_id: String,
+    /// The folder to restore; `None` rewinds the conversation only (`restoreFiles: false`).
+    pub(crate) cwd: Option<String>,
+    pub(crate) tree: String,
+    /// The run whose checkpoint the thread goes back to (0: the thread's start).
+    pub(crate) target: u64,
+}
+
+/// `SHARED_WORKSPACE_RESTORE_MESSAGE`.
+pub(crate) const SHARED_WORKSPACE_RESTORE_MESSAGE: &str = "File restore requires an isolated worktree. This workspace may contain changes from another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you no longer need.";
+
+/// `isCheckpointRestoreIsolated`: whether restoring `thread_id`'s files touches no folder
+/// another thread works in. A thread without a worktree of its own never is; nor is one whose
+/// checkpoint was taken elsewhere (`checkpoint_cwd`). Otherwise the restored folders (the
+/// worktree and the thread's nested repositories) must neither hold nor lie inside a folder of
+/// any other thread that is not deleted: its worktree, or its project folder when it has none,
+/// and its checkpoint folders. The reference's exemptions for idle side chats and finished
+/// subagent children on the same worktree are not made here: such a thread refuses.
+fn restore_isolated(
+    store: &crate::Store,
+    thread_id: &str,
+    worktree: Option<&str>,
+    checkpoint_cwd: &str,
+) -> bool {
+    let Some(worktree) = worktree else {
+        return false;
+    };
+    let resolve =
+        |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
+    let own = resolve(worktree);
+    if resolve(checkpoint_cwd) != own {
+        return false;
+    }
+    let mut restored = vec![own];
+    if let Some(thread) = store.threads.get(thread_id) {
+        restored.extend(
+            thread
+                .repository_checkpoints
+                .iter()
+                .map(|checkpoint| resolve(&checkpoint.cwd)),
+        );
+    }
+    let overlaps = |other: &std::path::Path| {
+        restored
+            .iter()
+            .any(|folder| folder.starts_with(other) || other.starts_with(folder))
+    };
+    for (id, other) in &store.threads {
+        if id == thread_id || !other.row["deletedAt"].is_null() {
+            continue;
+        }
+        let mut paths: Vec<String> = Vec::new();
+        match other.row["worktreePath"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+        {
+            Some(path) => paths.push(path.to_owned()),
+            None => {
+                let root = store
+                    .project_rows
+                    .get(&other.project_id)
+                    .and_then(|row| row["workspaceRoot"].as_str())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        store
+                            .projects
+                            .get(&other.project_id)
+                            .map(|p| p.path.clone())
+                    });
+                match root {
+                    Some(root) => paths.push(root),
+                    None => return false,
+                }
+            }
+        }
+        paths.extend(
+            other
+                .checkpoints
+                .iter()
+                .map(|checkpoint| checkpoint.cwd.clone()),
+        );
+        paths.extend(
+            other
+                .repository_checkpoints
+                .iter()
+                .map(|checkpoint| checkpoint.cwd.clone()),
+        );
+        // A folder that is gone holds nothing to protect.
+        if paths
+            .iter()
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .any(|path| overlaps(&path))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The reason a stop without one records: a person stopped the run
@@ -275,6 +382,12 @@ async fn dispatch_command<H: CommandHost>(
             "thread.create" | "thread.fork" | "delegated_task.request"
         )
     }) {
+        if kind == "checkpoint.rollback"
+            && !store.threads.contains_key(id)
+            && store.deleted_thread_ids.contains(id)
+        {
+            return Err(dispatch_error(format!("Thread {id} is deleted.")));
+        }
         let Some(thread) = store.threads.get(id) else {
             let msg = format!("No orchestration projection exists for thread {id}.");
             return Err(error(
@@ -867,6 +980,7 @@ async fn start_run<H: CommandHost>(
                             cwd: baseline_cwd,
                             captured_at: now(),
                             ready: true,
+                            stale: false,
                         },
                     })
                     .await;
@@ -3238,9 +3352,37 @@ async fn apply_command<H: CommandHost>(
                 })
                 .cloned();
             let Some(target) = target else {
-                return Err(anyhow::anyhow!(format!(
-                    "Checkpoint {checkpoint_id} was not found."
-                )));
+                // A nested repository's checkpoint is rolled back with the thread's own.
+                let repository_scope =
+                    state
+                        .store
+                        .read()
+                        .await
+                        .threads
+                        .get(thread_id)
+                        .and_then(|thread| {
+                            thread.repository_checkpoints.iter().find_map(|checkpoint| {
+                                let scope = crate::thread_projection::repository_scope_id(
+                                    thread_id,
+                                    &checkpoint.repository_path,
+                                );
+                                (crate::thread_projection::scope_checkpoint_id(
+                                    &scope,
+                                    checkpoint.ordinal,
+                                ) == checkpoint_id)
+                                    .then_some(scope)
+                            })
+                        });
+                return Err(anyhow::anyhow!(match repository_scope {
+                    Some(scope) if command["scopeId"].as_str() != Some(scope.as_str()) => format!(
+                        "Checkpoint {checkpoint_id} belongs to scope {scope}, not {}.",
+                        command["scopeId"].as_str().unwrap_or_default()
+                    ),
+                    Some(_) => format!(
+                        "Checkpoint {checkpoint_id} belongs to a tracked repository; roll back to the thread's own checkpoint instead."
+                    ),
+                    None => format!("Checkpoint {checkpoint_id} was not found."),
+                }));
             };
             if !target.ready && command.get("restoreFiles").and_then(Value::as_bool) != Some(false)
             {
@@ -3255,15 +3397,65 @@ async fn apply_command<H: CommandHost>(
                     command["scopeId"].as_str().unwrap_or_default()
                 )));
             }
+            let restore_files = command.get("restoreFiles").and_then(Value::as_bool) != Some(false);
+            // A thread in its project folder shares it with everyone else's changes: its files
+            // are never restored (`isCheckpointRestoreIsolated`).
+            let folder = {
+                let store = state.store.read().await;
+                store.threads.get(thread_id).map(|thread| {
+                    let root = store
+                        .project_rows
+                        .get(&thread.project_id)
+                        .and_then(|row| row["workspaceRoot"].as_str())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            store
+                                .projects
+                                .get(&thread.project_id)
+                                .map(|p| p.path.clone())
+                        })
+                        .unwrap_or_default();
+                    thread.row["worktreePath"]
+                        .as_str()
+                        .filter(|path| !path.is_empty())
+                        .filter(|path| {
+                            std::path::Path::new(path.trim_end_matches('/'))
+                                != std::path::Path::new(root.trim_end_matches('/'))
+                        })
+                        .map(str::to_owned)
+                })
+            };
+            let worktree = folder.flatten();
+            if restore_files
+                && !restore_isolated(
+                    &*state.store.read().await,
+                    thread_id,
+                    worktree.as_deref(),
+                    &target.cwd,
+                )
+            {
+                return Err(anyhow::anyhow!(SHARED_WORKSPACE_RESTORE_MESSAGE));
+            }
             let second = state
                 .commit_receipted(
                     Event::ThreadPatched {
                         thread_id: thread_id.to_owned(),
-                        patch: json!({"row":{"rollbackRequestId":receipt.command_id,"rollbackFailure":Value::Null}}),
+                        patch: json!({"row":{
+                            "rollbackRequestId":receipt.command_id,
+                            "rollbackFailure":Value::Null,
+                            "rollbackUnrestored":Value::Null,
+                        }}),
                     },
                     Some(receipt.clone()),
                 )
                 .await?;
+            state.clone().restore_checkpoint_files(CheckpointRestore {
+                thread_id: thread_id.to_owned(),
+                request_id: receipt.command_id.clone(),
+                cwd: worktree.filter(|_| restore_files),
+                tree: target.tree.clone(),
+                target: target.turn_count,
+            });
             return Ok(second.id);
         }
         "thread.created.record" => {

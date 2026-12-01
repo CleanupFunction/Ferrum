@@ -3182,7 +3182,8 @@ async fn repository_diffs(
         let (Some(first), Some(last)) = (range.first(), range.last()) else {
             continue;
         };
-        if first.ordinal == last.ordinal {
+        // A repository found during a run has no tree to start from.
+        if first.ordinal == last.ordinal || first.missing || last.missing {
             continue;
         }
         let diff = git_diff_checkpoint(&last.cwd, &first.tree, &last.tree, ignore_whitespace).await;

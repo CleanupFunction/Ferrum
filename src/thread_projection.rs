@@ -1255,7 +1255,7 @@ impl Thread {
             "ordinalWithinScope":checkpoint.turn_count,
             "appRunOrdinal":if checkpoint.turn_count == 0 {Value::Null} else {json!(checkpoint.turn_count)},
             "ref":checkpoint.tree,
-            "status":if checkpoint.ready {"ready"} else {"missing"},
+            "status":if checkpoint.stale {"stale"} else if checkpoint.ready {"ready"} else {"missing"},
             "files":[],
             "capturedAt":iso(checkpoint.captured_at)
         })).collect::<Vec<_>>();
@@ -1310,11 +1310,23 @@ impl Thread {
         turn_items.splice(0..0, array("nativeTurnItems"));
         if wire {
             // As snapshots serve them: without input still waiting in the
-            // queue (the database keeps it).
+            // queue (the database keeps it), nor the items of runs a rollback
+            // undid (`visibleTurnItems`).
+            let rolled_back: Vec<String> = self
+                .runs
+                .iter()
+                .filter(|run| run.status == "rolled_back")
+                .map(|run| run.wire_id())
+                .collect();
             turn_items = turn_items
                 .iter()
                 .filter(|item| {
                     !(item["type"] == "user_message" && item["inputIntent"] == "queued_turn")
+                })
+                .filter(|item| {
+                    item["runId"]
+                        .as_str()
+                        .is_none_or(|run| !rolled_back.iter().any(|id| id == run))
                 })
                 .map(crate::wire_items::wire_item)
                 .collect();
@@ -1891,7 +1903,13 @@ impl Thread {
                 "ordinalWithinScope": checkpoint.ordinal,
                 "appRunOrdinal": null,
                 "ref": checkpoint.tree,
-                "status": "ready",
+                "status": if checkpoint.stale {
+                    "stale"
+                } else if checkpoint.missing {
+                    "missing"
+                } else {
+                    "ready"
+                },
                 "files": checkpoint.files,
                 "capturedAt": iso(checkpoint.captured_at),
             }));
@@ -2104,7 +2122,9 @@ fn stored_checkpoints(projection: &Value) -> Vec<crate::CheckpointRecord> {
                 .unwrap_or_default()
                 .to_owned(),
             captured_at: iso_millis(&checkpoint["capturedAt"]),
-            ready: checkpoint["status"] == "ready",
+            // A stale checkpoint was ready before a rollback undid its turn.
+            ready: matches!(checkpoint["status"].as_str(), Some("ready" | "stale")),
+            stale: checkpoint["status"] == "stale",
         })
         .collect()
 }
@@ -2144,9 +2164,11 @@ fn stored_repository_checkpoints(projection: &Value) -> Vec<crate::RepositoryChe
                 ordinal: checkpoint["ordinalWithinScope"].as_u64().unwrap_or(0),
                 run_ordinal: run.and_then(named_ordinal).unwrap_or(0),
                 baseline: checkpoint["runId"].is_null(),
+                missing: checkpoint["status"] == "missing",
                 tree: checkpoint["ref"].as_str().unwrap_or_default().to_owned(),
                 files: checkpoint["files"].as_array().cloned().unwrap_or_default(),
                 captured_at: iso_millis(&checkpoint["capturedAt"]),
+                stale: checkpoint["status"] == "stale",
             })
         })
         .collect()
@@ -2468,6 +2490,7 @@ mod sender_note_tests {
             cwd: "/w".into(),
             captured_at: at(0),
             ready: true,
+            stale: false,
         }];
         let projection = thread.full_projection();
         assert_eq!(projection["checkpointScopes"][0]["createdAt"], iso(at(2)));

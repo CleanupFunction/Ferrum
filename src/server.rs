@@ -452,6 +452,9 @@ impl crate::orchestration::CommandHost for AppState {
     fn generate_title(self: Arc<Self>, effect: crate::title_generation::TitleEffect) {
         tokio::spawn(crate::title_generation::execute(self, effect));
     }
+    fn restore_checkpoint_files(self: Arc<Self>, effect: crate::orchestration::CheckpointRestore) {
+        tokio::spawn(crate::checkpoint_rollback::execute(self, effect));
+    }
     fn sync_pull_request_link(self: Arc<Self>, thread_id: String, target: serde_json::Value) {
         let state = self.clone();
         crate::runtime::Runtime::spawn(

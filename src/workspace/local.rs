@@ -188,6 +188,14 @@ impl Workspace for LocalWorkspace {
         }
         .boxed()
     }
+    fn restore_git_tree<'a>(
+        &'a self,
+        cwd: &'a str,
+        tree: &'a str,
+        nested: &'a [String],
+    ) -> WorkspaceFuture<'a, Result<(), String>> {
+        restore_git_tree(cwd, tree, nested).boxed()
+    }
     fn checkpoint_repositories<'a>(
         &'a self,
         project_root: &'a str,
@@ -606,6 +614,121 @@ async fn nested_exclusions(cwd: &str, nested: &[String]) -> Vec<String> {
     };
     relative.retain(|path| !ignored.contains(path));
     relative
+}
+
+/// What Git reports when another Git process holds the index (`GIT_INDEX_LOCKED_DETAIL`).
+pub(crate) const GIT_INDEX_LOCKED: &str =
+    "Git's index is locked. Wait for other Git operations to finish, then try again.";
+
+/// A Git command for a restore: its success, standard output and the detail of a failure.
+async fn restore_git(cwd: &str, args: &[String]) -> Result<String, String> {
+    let output = crate::login_shell::tokio_command("git")
+        .args(["-C", cwd])
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if stderr.contains("index.lock") && stderr.contains("File exists") {
+        return Err(GIT_INDEX_LOCKED.to_owned());
+    }
+    Err(stderr.trim().to_owned())
+}
+
+/// `restoreCheckpoint` against a tree: the checkpoint's tracked files back into the working
+/// tree and the index, the files it lacks cleaned away, and the index put back to HEAD.
+async fn apply_git_tree(cwd: &str, tree: &str, excluded: &[String]) -> Result<(), String> {
+    let mut scope = vec![".".to_owned()];
+    scope.extend(
+        excluded
+            .iter()
+            .map(|path| format!(":(exclude,literal){path}")),
+    );
+    let with = |args: &[&str]| {
+        let mut all: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        all.push("--".to_owned());
+        all.extend(scope.iter().cloned());
+        all
+    };
+    let reset = with(&["reset", "--quiet"]);
+    let tracked = restore_git(
+        cwd,
+        &with(&["ls-files", "--cached", &format!("--with-tree={tree}"), "-z"]),
+    )
+    .await?;
+    // An empty index and an empty checkpoint leave restore nothing to match.
+    if !tracked.is_empty() {
+        restore_git(
+            cwd,
+            &with(&[
+                "restore",
+                "--source",
+                tree,
+                "--worktree",
+                "--staged",
+                "--ignore-skip-worktree-bits",
+            ]),
+        )
+        .await?;
+    }
+    // Restoring away the last tracked file can remove a nested folder.
+    let _ = std::fs::create_dir_all(cwd);
+    // Removing a new `.gitignore` shows the files it hid: clean until nothing more goes.
+    for _ in 0..4 {
+        match restore_git(cwd, &with(&["clean", "-fd"])).await {
+            Ok(out) if out.lines().any(|line| line.starts_with("Removing ")) => continue,
+            Ok(_) => break,
+            Err(error) => {
+                let _ = restore_git(cwd, &reset).await;
+                return Err(error);
+            }
+        }
+    }
+    let left = restore_git(cwd, &with(&["clean", "-dn"]))
+        .await
+        .unwrap_or_default();
+    if left.lines().any(|line| line.starts_with("Would remove")) {
+        let _ = restore_git(cwd, &reset).await;
+        return Err("Could not clean the checkpoint workspace: untracked files remain.".into());
+    }
+    restore_git(cwd, &reset).await.map(|_| ())
+}
+
+/// [`Workspace::restore_git_tree`](super::Workspace::restore_git_tree) here: checked first, so
+/// nothing is written for a checkpoint that is gone, and undone from a snapshot taken just
+/// before when it fails part way.
+pub(crate) async fn restore_git_tree(
+    cwd: &str,
+    tree: &str,
+    nested: &[String],
+) -> Result<(), String> {
+    let resolved = restore_git(
+        cwd,
+        &[
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            format!("{tree}^{{tree}}"),
+        ],
+    )
+    .await
+    .map(|out| out.trim().to_owned())
+    .ok()
+    .filter(|id| !id.is_empty())
+    .ok_or_else(|| "Checkpoint ref is unavailable.".to_owned())?;
+    let excluded = nested_exclusions(cwd, nested).await;
+    let before = capture_git_tree_without(cwd, &excluded).await;
+    let restored = apply_git_tree(cwd, &resolved, &excluded).await;
+    if restored.is_err() {
+        if let Some(before) = before {
+            let _ = apply_git_tree(cwd, &before, &excluded).await;
+        }
+    }
+    restored
 }
 
 /// `git diff --numstat` between two trees, as checkpoint file summaries.
