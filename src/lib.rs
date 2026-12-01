@@ -146,6 +146,7 @@ pub const PROTOCOL_VERSION: u32 = 2;
 #[cfg(feature = "native")]
 mod background_work;
 mod commit_timing;
+mod compact_ids;
 pub mod event_log;
 pub mod persistence;
 pub mod platform;
