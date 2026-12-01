@@ -28,6 +28,16 @@ Refusals (nothing changes on disk in any of them):
 - locked index: Git's index lock is held in the worktree while the restore runs: every attempt
   fails, and the thread records the index-lock message.
 
+Task folder:
+- task folder: the project repository holds a repository `a` of its own (untracked in it), so
+  the worktree launch makes a task folder: the project's worktree with `a`'s inside it. The
+  turn writes `a/README.md` too, and the hand edits also change `a/README.md` and add
+  `a/extra.txt`. The rollback restores both folders: `a`'s from its own checkpoint. Compared
+  too: `a`'s `git status` and branch.
+- task folder with a locked repository: the same, with Git's index lock held in `a`'s
+  worktree: `a` cannot be restored, so the project's worktree, restored first, is put back
+  too, and the thread records the index-lock message.
+
 Compared: the dispatch reply, every file in the folder with its content (not `.git`),
 `git status`, HEAD and the branch, and the thread's rollback fields, runs and checkpoint
 statuses (from the turn's checkpoint on). All data is fake: temporary homes, local repositories and a fake CLI.
@@ -127,9 +137,17 @@ def state(server, folder):
     }
 
 
-def flow(server, root, strategy, restore_files, before=None, change=None, target_of=None):
+def flow(server, root, strategy, restore_files, before=None, change=None, target_of=None, nested=False,
+         fails=False):
     folder = root / "projects" / "app"
     project_repository(folder)
+    if nested:
+        inner = folder / "a"
+        inner.mkdir()
+        git("init", "-qb", "main", str(inner))
+        (inner / "README.md").write_text("a\n")
+        git("-C", str(inner), "add", ".")
+        git("-C", str(inner), "-c", "user.email=test@example.test", "-c", "user.name=Parity", "commit", "-qm", "A")
     if target_of is not None:
         clone = folder / "vendor" / "lib"
         clone.mkdir(parents=True)
@@ -152,6 +170,9 @@ def flow(server, root, strategy, restore_files, before=None, change=None, target
     head = git("-C", str(worktree), "rev-parse", "HEAD")
     record["after the turn"] = files(worktree)
     hand_edits(worktree)
+    if nested:
+        (worktree / "a" / "README.md").write_text("a edited by hand\n")
+        (worktree / "a" / "extra.txt").write_text("added by hand\n")
     pick = target_of or (lambda checkpoint: checkpoint.get("appRunOrdinal") == 1)
     target = next((c for c in current.get("checkpoints", []) if pick(c)), {})
     command = {"type": "checkpoint.rollback", "commandId": "rollback-1", "threadId": THREAD,
@@ -166,11 +187,18 @@ def flow(server, root, strategy, restore_files, before=None, change=None, target
     record["dispatch"] = {"_tag": reply.get("_tag"), "cause": reply.get("cause") if reply.get("_tag") != "Success" else None}
     edited = files(worktree)
     # The restore runs after the dispatch answers: wait for the files to change or a failure.
-    wait_for(server, lambda p: files(worktree) != edited or (p.get("thread") or {}).get("rollbackFailure"),
-             10 if restore_files is None and reply.get("_tag") == "Success" else 2)
+    failed = lambda p: (p.get("thread") or {}).get("rollbackFailure")
+    # A restore that fails puts back what it restored before each new attempt: only its
+    # recorded failure says it ended.
+    wait_for(server, failed if fails else lambda p: files(worktree) != edited or failed(p),
+             15 if fails else 10 if restore_files is None and reply.get("_tag") == "Success" else 2)
     time.sleep(0.5)
     record["after the rollback"] = state(server, worktree)
     record["head moved"] = git("-C", str(worktree), "rev-parse", "HEAD") != head
+    if nested:
+        record["a after the rollback"] = {
+            "status": git("-C", str(worktree / "a"), "status", "--porcelain=v1", "-uall"),
+            "branch": git("-C", str(worktree / "a"), "rev-parse", "--abbrev-ref", "HEAD")}
     record["rollbackRequestId"] = (projection(server).get("thread") or {}).get("rollbackRequestId")
     return record
 
@@ -238,11 +266,25 @@ def locked_index(server, root):
         path = git("-C", str(worktree), "rev-parse", "--path-format=absolute", "--git-path", "index.lock")
         Path(path).write_text("")
         return "locked"
-    record = flow(server, root, WORKTREE, None, before=lock)
+    record = flow(server, root, WORKTREE, None, before=lock, fails=True)
     return record
 
 
+def task_folder(server, root):
+    return flow(server, root, WORKTREE, None, nested=True)
+
+
+def task_folder_locked(server, root):
+    def lock(server, worktree):
+        path = git("-C", str(worktree / "a"), "rev-parse", "--path-format=absolute", "--git-path", "index.lock")
+        Path(path).write_text("")
+        return "locked"
+    return flow(server, root, WORKTREE, None, nested=True, before=lock, fails=True)
+
+
 FLOWS = (("restore latest", restore_latest),
+         ("task folder", task_folder),
+         ("task folder with a locked repository", task_folder_locked),
          ("wrong scope", wrong_scope),
          ("unknown checkpoint", unknown_checkpoint),
          ("deleted thread", deleted_thread),
@@ -256,7 +298,9 @@ FLOWS = (("restore latest", restore_latest),
 def scenario(tmp, name):
     steps = json.loads((FIXTURES / "codex_turn.json").read_text())
     at = next(i for i, step in enumerate(steps["steps"]) if step.get("expect") == "turn/start")
-    steps["steps"].insert(at + 1, {"writeFiles": CLONE_FILES if "repository-checkpoint" in name else TURN_FILES})
+    written = CLONE_FILES if "repository-checkpoint" in name else \
+        {**TURN_FILES, "a/README.md": "a from the turn\n"} if "task-folder" in name else TURN_FILES
+    steps["steps"].insert(at + 1, {"writeFiles": written})
     path = tmp / f"{name}.json"
     path.write_text(json.dumps(steps))
     return path

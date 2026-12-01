@@ -21,13 +21,26 @@ pub(crate) async fn execute(state: Arc<AppState>, effect: CheckpointRestore) {
         fail(&state, &effect, ROLLBACK_FAILED_MESSAGE.to_owned()).await;
         return;
     }
+    let mut unrestorable = Vec::new();
     if let Some(cwd) = &effect.cwd {
-        if !restore_files(&state, &effect, cwd).await {
-            return;
+        match restore_files(&state, &effect, cwd).await {
+            Some(left) => unrestorable = left,
+            None => return,
         }
     }
-    // The rewind's records (the reference's final write): the runs after the target and the
-    // checkpoints taken after it.
+    // The rewind's records (the reference's final write): first the repositories it left as
+    // they were, then the runs after the target and the checkpoints taken after it.
+    if !unrestorable.is_empty() {
+        let _ = state
+            .commit(crate::Event::ThreadPatched {
+                thread_id: effect.thread_id.clone(),
+                patch: json!({"row": {"rollbackUnrestored": {
+                    "requestId": effect.request_id,
+                    "repositories": unrestorable,
+                }}}),
+            })
+            .await;
+    }
     let _ = state
         .commit(crate::Event::ConversationRolledBack {
             thread_id: effect.thread_id.clone(),
@@ -135,28 +148,136 @@ async fn fail(state: &Arc<AppState>, effect: &CheckpointRestore, message: String
     .await;
 }
 
-/// The thread's folder back to the checkpoint, tried [`ATTEMPTS`] times; false (with the
-/// failure recorded on the thread) when every attempt failed.
-async fn restore_files(state: &Arc<AppState>, effect: &CheckpointRestore, cwd: &str) -> bool {
+/// A folder a rollback restores: to `tree`, leaving out the repositories at `nested`.
+struct Target {
+    cwd: String,
+    tree: String,
+    nested: Vec<String>,
+}
+
+/// `repositoryRewindCheckpoint`: the checkpoint a repository goes back to for the rollback to
+/// run `target`: its first usable one from the target on, unless that is a later run's own
+/// (it holds that run's changes) or a run of its that left no tree lies before it.
+fn rewind_checkpoint(checkpoints: &[&crate::RepositoryCheckpoint], target: u64) -> Option<String> {
+    let first = checkpoints.iter().find(|checkpoint| {
+        checkpoint.ordinal >= target && !checkpoint.missing && !checkpoint.stale
+    })?;
+    if first.ordinal != target && !first.baseline {
+        return None;
+    }
+    let gap = checkpoints.iter().any(|checkpoint| {
+        !checkpoint.baseline
+            && checkpoint.missing
+            && checkpoint.ordinal > target
+            && checkpoint.ordinal < first.ordinal
+    });
+    (!gap).then(|| first.tree.clone())
+}
+
+/// What the rollback restores: the thread's folder, then, for a thread in a task folder, each
+/// repository it checkpoints that has a checkpoint to go back to (in their order); and the
+/// names of those it leaves as they are although a later run recorded them.
+async fn targets(
+    state: &Arc<AppState>,
+    effect: &CheckpointRestore,
+    cwd: &str,
+) -> (Vec<Target>, Vec<String>) {
+    let repositories = crate::turn::checkpoint_repositories(
+        state,
+        CommandHost::workspace(&**state),
+        &effect.thread_id,
+    )
+    .await;
+    let others = |own: &str| -> Vec<String> {
+        repositories
+            .iter()
+            .filter(|repository| repository.cwd != own)
+            .map(|repository| repository.cwd.clone())
+            .collect()
+    };
+    let mut targets = vec![Target {
+        cwd: cwd.to_owned(),
+        tree: effect.tree.clone(),
+        nested: others(cwd),
+    }];
+    let mut unrestorable = Vec::new();
+    // Only a task folder's repositories are the thread's own to restore.
+    if crate::task_folders::find_containing(&state.local.data_dir, cwd).is_none() {
+        return (targets, unrestorable);
+    }
+    let store = state.store.read().await;
+    let Some(thread) = store.threads.get(&effect.thread_id) else {
+        return (targets, unrestorable);
+    };
+    for repository in &repositories {
+        let mut checkpoints: Vec<&crate::RepositoryCheckpoint> = thread
+            .repository_checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.repository_path == repository.repository_path)
+            .collect();
+        checkpoints.sort_by_key(|checkpoint| checkpoint.ordinal);
+        match rewind_checkpoint(&checkpoints, effect.target) {
+            Some(tree) => targets.push(Target {
+                cwd: repository.cwd.clone(),
+                tree,
+                nested: others(&repository.cwd),
+            }),
+            None => {
+                if checkpoints.iter().any(|checkpoint| {
+                    checkpoint.ordinal > effect.target
+                        && (!checkpoint.missing || !checkpoint.baseline)
+                }) {
+                    unrestorable.push(repository.label.clone());
+                }
+            }
+        }
+    }
+    (targets, unrestorable)
+}
+
+/// Restores every target in order, all or none: a folder already restored when a later one
+/// fails is put back from the snapshot taken just before it.
+async fn restore_all(state: &Arc<AppState>, targets: &[Target]) -> Result<(), String> {
+    let workspace = CommandHost::workspace(&**state);
+    let mut done: Vec<(&Target, String)> = Vec::new();
+    for target in targets {
+        let before = workspace
+            .capture_git_tree_excluding(&target.cwd, &target.nested)
+            .await;
+        if let Err(error) = workspace
+            .restore_git_tree(&target.cwd, &target.tree, &target.nested)
+            .await
+        {
+            for (restored, snapshot) in done.iter().rev() {
+                let _ = workspace
+                    .restore_git_tree(&restored.cwd, snapshot, &restored.nested)
+                    .await;
+            }
+            return Err(error);
+        }
+        if let Some(before) = before {
+            done.push((target, before));
+        }
+    }
+    Ok(())
+}
+
+/// The thread's folders back to the checkpoint, tried [`ATTEMPTS`] times: the repositories it
+/// left as they were, or `None` (with the failure recorded on the thread) when every attempt
+/// failed.
+async fn restore_files(
+    state: &Arc<AppState>,
+    effect: &CheckpointRestore,
+    cwd: &str,
+) -> Option<Vec<String>> {
     let mut last = String::new();
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(100 << (attempt - 1))).await;
         }
-        let nested: Vec<String> = crate::turn::checkpoint_repositories(
-            state,
-            CommandHost::workspace(&**state),
-            &effect.thread_id,
-        )
-        .await
-        .into_iter()
-        .map(|repository| repository.cwd)
-        .collect();
-        match CommandHost::workspace(&**state)
-            .restore_git_tree(cwd, &effect.tree, &nested)
-            .await
-        {
-            Ok(()) => return true,
+        let (targets, unrestorable) = targets(state, effect, cwd).await;
+        match restore_all(state, &targets).await {
+            Ok(()) => return Some(unrestorable),
             Err(error) => last = error,
         }
     }
@@ -166,16 +287,6 @@ async fn restore_files(state: &Arc<AppState>, effect: &CheckpointRestore, cwd: &
     } else {
         ROLLBACK_FAILED_MESSAGE.to_owned()
     };
-    let _ = crate::orchestration::dispatch_orchestration_command(
-        state.clone(),
-        json!({
-            "type": "checkpoint.rollback.fail",
-            "commandId": format!("{}:rollback-failed", effect.request_id),
-            "threadId": effect.thread_id,
-            "requestId": effect.request_id,
-            "message": message,
-        }),
-    )
-    .await;
-    false
+    fail(state, effect, message).await;
+    None
 }
