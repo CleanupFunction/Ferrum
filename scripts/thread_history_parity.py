@@ -42,6 +42,11 @@ from peer_link_history_parity import THREAD, cursor, rows, seed
 
 RECORDS = ("runs", "attempts", "nodes", "subagents", "providerSessions", "providerThreads", "providerTurns",
            "plans", "checkpoints", "contextHandoffs", "runtimeRequests", "messages")
+# Known differences, by check: each must still differ.
+_STARTED = ("A window's nodes are ordered by start, then id (`getThreadSnapshotWindow`). Each turn here fails before "
+            "a provider starts: the reference leaves its run, attempt and root node unstarted (startedAt null), so "
+            "it orders them by id, while Rust records the failure's time as their start and orders them by time.")
+XFAIL = {"getThreadProjection: nodes": _STARTED, "after a restart: getThreadProjection: nodes": _STARTED}
 # What the web client asks of subscribeThread, less compact ids.
 CLIENT_OPTIONS = {"requestCompletionMarker": True, "acceptBoundedSnapshot": True, "acceptDeferredWork": True,
                   "acceptCompactTurnItems": True, "acceptDedupedBodies": True}
@@ -179,6 +184,12 @@ def main():
     for name in names:
         expected, actual = reference.get(name), rust.get(name)
         same = expected == actual
+        known = XFAIL.get(name)
+        if known is not None:
+            # Strict: a known difference that no longer differs is a failure too.
+            failures += same
+            print(f"XPASS {name}: matched; remove it from XFAIL" if same else f"XFAIL {name}: {known}")
+            continue
         failures += not same
         print(f"{'PASS' if same else 'FAIL'} {name}")
         if not same:

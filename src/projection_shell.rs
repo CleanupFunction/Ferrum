@@ -10,7 +10,7 @@
 use serde_json::{json, Map, Value};
 
 /// Milliseconds since the epoch of an ISO timestamp.
-fn millis(value: &Value) -> Option<i128> {
+pub(crate) fn millis(value: &Value) -> Option<i128> {
     let text = value.as_str()?;
     time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
         .ok()
@@ -102,7 +102,7 @@ fn is_activity(run: &Value) -> bool {
 }
 
 /// `idleCompactionOf`: the idle compaction a `/compact` message asked for.
-fn idle_compaction(message: &Value) -> bool {
+pub(crate) fn idle_compaction(message: &Value) -> bool {
     let compaction = message["role"] == "user"
         && message["text"]
             .as_str()
@@ -116,7 +116,7 @@ fn idle_compaction(message: &Value) -> bool {
             || (message["createdBy"] == "agent" && message["creationSource"] == "server"))
 }
 
-fn is_silent(run: &Value, projection: &Value) -> bool {
+pub(crate) fn is_silent(run: &Value, projection: &Value) -> bool {
     run["status"] != "failed"
         && array(projection, "messages")
             .iter()

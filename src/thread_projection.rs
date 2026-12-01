@@ -1132,6 +1132,23 @@ impl Thread {
         self.computed_projection(wire)
     }
 
+    /// `read` of every one of the thread's turn items as stored, shown or not (a window's
+    /// rules read hidden ones too: `thread_history::Kept`).
+    pub(crate) fn with_stored_turn_items<R>(&self, read: impl FnOnce(&[Value]) -> R) -> R {
+        match &self.stored {
+            Some(stored) => read(
+                stored.get()["turnItems"]
+                    .as_array()
+                    .map_or(&[], Vec::as_slice),
+            ),
+            None => read(
+                self.computed_projection(false)["turnItems"]
+                    .as_array()
+                    .map_or(&[], Vec::as_slice),
+            ),
+        }
+    }
+
     /// The projection as `statev2.sqlite` holds it: every record in full.
     pub(crate) fn full_projection(&self) -> Value {
         self.projection_with(false)
@@ -1451,7 +1468,9 @@ impl Thread {
         let (bounded, history_cursor, has_more_history) = if windowed {
             crate::thread_history::bounded_snapshot_of_window(&projection, sequence)
         } else {
-            crate::thread_history::bounded_snapshot(&projection, sequence)
+            self.with_stored_turn_items(|items| {
+                crate::thread_history::bounded_snapshot(&projection, sequence, items)
+            })
         };
         projection = bounded;
         if options["acceptDedupedBodies"] == true {
@@ -1718,6 +1737,7 @@ pub(crate) fn wire_window_of(
     if let Some(items) = projection["turnItems"].as_array_mut() {
         items.extend(records.cards.iter().map(crate::wire_items::wire_item));
     }
+    projection[crate::thread_history::KEPT_FIELD] = records.kept.to_value();
     projection
 }
 

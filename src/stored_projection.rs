@@ -45,6 +45,8 @@ pub(crate) struct WindowRecords {
     pub cards: Vec<Value>,
     /// The ordinal of each message's first timeline row, for the messages' order.
     pub message_ordinals: HashMap<String, i64>,
+    /// What the window keeps besides its rows' cohort.
+    pub kept: crate::thread_history::Kept,
 }
 
 /// Reads one thread's records from the database.

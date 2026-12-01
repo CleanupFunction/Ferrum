@@ -627,14 +627,18 @@ fn active(value: &Value, statuses: &[&str]) -> bool {
 /// - those rows renumbered from 0 as its timeline, so the window's cursor counts from there, and
 ///   as its turn items with the pending request cards;
 /// - the runs, attempts, nodes, subagents and provider sessions of those rows, and the live ones.
-fn snapshot_read(projection: &Value) -> Value {
-    snapshot_read_with(projection, PAGE_POLICY.max_user_turns)
+fn snapshot_read(projection: &Value, kept: &Kept) -> Value {
+    snapshot_read_with(projection, PAGE_POLICY.max_user_turns, kept)
 }
 
 /// [`snapshot_read`] with `user_turn_limit` user turns (`userTurnLimit`), or, without one, only
 /// the newest 77 rows: no user turn bounds the window or widens it to a whole turn, as
 /// `getThreadSnapshotWindow` reads for `orchestration.getThreadProjection`.
-fn snapshot_read_with(projection: &Value, user_turn_limit: Option<usize>) -> Value {
+fn snapshot_read_with(
+    projection: &Value,
+    user_turn_limit: Option<usize>,
+    kept_too: &Kept,
+) -> Value {
     let rows = array(projection, "visibleTurnItems");
     let limit = user_turn_limit.unwrap_or(0) + 2;
     let items: Vec<&Value> = rows.iter().map(item).collect();
@@ -704,48 +708,253 @@ fn snapshot_read_with(projection: &Value, user_turn_limit: Option<usize>) -> Val
         projection,
         kept.iter().map(|&i| rows[i].clone()).collect(),
         cards,
+        kept_too,
     )
+}
+
+/// The thread's latest todo list (`getThreadSnapshotWindow`'s `latestTodoList`): a window keeps
+/// it, its run and that run's provider thread, so a newer completion keeps an older active list
+/// from resurfacing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LatestTodo {
+    pub plan_id: String,
+    pub run_id: String,
+    pub provider_thread_id: Option<String>,
+    /// The greatest plan id of its run, which orders it among that run's plans.
+    pub last_plan_id: Option<String>,
+}
+
+/// What a window keeps besides its rows' cohort: the run the thread's shell row presents
+/// (`presentedShellRunId`) and the latest todo list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Kept {
+    pub presented_run: Option<String>,
+    pub latest_todo: Option<LatestTodo>,
+    /// The thread's newest turn item, shown or not: a window always reads it, so what it names
+    /// is in the window's cohort.
+    pub newest_item: Option<Value>,
+}
+
+const LIVE_RUN: [&str; 5] = ["queued", "preparing", "starting", "running", "waiting"];
+
+impl Kept {
+    /// From a whole projection (wire shape) and every one of its turn items as stored (`items`,
+    /// shown or not), as the database's queries read them.
+    pub(crate) fn of(projection: &Value, items: &[Value]) -> Kept {
+        Kept {
+            presented_run: presented_run(projection, items),
+            latest_todo: latest_todo(projection, items),
+            newest_item: items
+                .iter()
+                .max_by(|a, b| {
+                    (a["ordinal"].as_i64(), a["id"].as_str())
+                        .cmp(&(b["ordinal"].as_i64(), b["id"].as_str()))
+                })
+                .cloned(),
+        }
+    }
+
+    /// As a window read from the database carries it (`statev2::read::thread_window`).
+    pub(crate) fn to_value(&self) -> Value {
+        json!({
+            "presentedRun": self.presented_run,
+            "latestTodo": self.latest_todo.as_ref().map(|todo| json!({
+                "planId": todo.plan_id, "runId": todo.run_id,
+                "providerThreadId": todo.provider_thread_id, "lastPlanId": todo.last_plan_id,
+            })),
+            "newestItem": self.newest_item,
+        })
+    }
+
+    fn from_value(value: &Value) -> Kept {
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        Kept {
+            presented_run: text(&value["presentedRun"]),
+            latest_todo: value["latestTodo"].as_object().map(|todo| LatestTodo {
+                plan_id: text(&todo["planId"]).unwrap_or_default(),
+                run_id: text(&todo["runId"]).unwrap_or_default(),
+                provider_thread_id: text(&todo["providerThreadId"]),
+                last_plan_id: text(&todo["lastPlanId"]),
+            }),
+            newest_item: Some(value["newestItem"].clone()).filter(|item| !item.is_null()),
+        }
+    }
+}
+
+/// Where a window read from the database carries [`Kept`] in its projection until it is read.
+pub(crate) const KEPT_FIELD: &str = "_windowKept";
+
+/// `presentedShellRunId`: the newest run that is not held in the queue, not silent (an idle
+/// compaction), and not cancelled before it started while an earlier run outlived it.
+fn presented_run(projection: &Value, items: &[Value]) -> Option<String> {
+    let runs = array(projection, "runs");
+    let ordinal = |run: &Value| run["ordinal"].as_i64().unwrap_or_default();
+    // `isSilentShellRun`: an idle compaction's run that did not fail, over every stored item.
+    let silent = |run: &Value| {
+        run["status"] != "failed"
+            && array(projection, "messages").iter().any(|message| {
+                message["id"] == run["userMessageId"]
+                    && crate::projection_shell::idle_compaction(message)
+            })
+            && !items.iter().any(|item| {
+                item["runId"] == run["id"]
+                    && item["type"] == "compaction"
+                    && item["status"] == "failed"
+            })
+    };
+    let completed = |run: &Value| crate::projection_shell::millis(&run["completedAt"]);
+    let outlived = |run: &Value| {
+        run["status"] == "cancelled"
+            && run["startedAt"].is_null()
+            && completed(run).is_some_and(|at| {
+                runs.iter().any(|earlier| {
+                    ordinal(earlier) < ordinal(run)
+                        && earlier["status"] != "queued"
+                        && !silent(earlier)
+                        && completed(earlier).is_none_or(|done| done >= at)
+                })
+            })
+    };
+    runs.iter()
+        .filter(|run| !(run["status"] == "queued" && run["queueHeld"] == true))
+        .filter(|run| !outlived(run) && !silent(run))
+        .max_by(|a, b| (ordinal(a), a["id"].as_str()).cmp(&(ordinal(b), b["id"].as_str())))
+        .and_then(|run| run["id"].as_str().map(str::to_owned))
+}
+
+/// `latestTodoList`: the newest run's todo list (not superseded), and when that run has several,
+/// the one its newest todo row names.
+fn latest_todo(projection: &Value, items: &[Value]) -> Option<LatestTodo> {
+    let runs: HashMap<&str, &Value> = array(projection, "runs")
+        .iter()
+        .filter_map(|run| Some((run["id"].as_str()?, run)))
+        .collect();
+    let plans = array(projection, "plans");
+    let todo = |plan: &Value| plan["kind"] == "todo_list" && plan["status"] != "superseded";
+    let (owner_plan, owner) = plans
+        .iter()
+        .filter(|plan| todo(plan))
+        .filter_map(|plan| Some((plan, *runs.get(plan["runId"].as_str()?)?)))
+        .max_by(|(a, ra), (b, rb)| {
+            (ra["ordinal"].as_i64(), a["id"].as_str())
+                .cmp(&(rb["ordinal"].as_i64(), b["id"].as_str()))
+        })?;
+    let run_id = owner["id"].as_str()?.to_owned();
+    let in_run = |plan: &&Value| plan["runId"].as_str() == Some(run_id.as_str());
+    let run_todos: HashSet<&str> = plans
+        .iter()
+        .filter(in_run)
+        .filter(|plan| todo(plan))
+        .filter_map(|plan| plan["id"].as_str())
+        .collect();
+    let owner_id = owner_plan["id"].as_str()?;
+    let plan_id = if run_todos.iter().any(|id| *id != owner_id) {
+        items
+            .iter()
+            .filter(|item| {
+                item["type"] == "todo_list" && item["runId"].as_str() == Some(run_id.as_str())
+            })
+            .filter(|item| {
+                item["planId"]
+                    .as_str()
+                    .is_some_and(|id| run_todos.contains(id))
+            })
+            .max_by_key(|item| item["ordinal"].as_i64())
+            .and_then(|item| item["planId"].as_str())
+            .unwrap_or(owner_id)
+    } else {
+        owner_id
+    };
+    Some(LatestTodo {
+        plan_id: plan_id.to_owned(),
+        run_id: run_id.clone(),
+        provider_thread_id: owner["providerThreadId"].as_str().map(str::to_owned),
+        last_plan_id: plans
+            .iter()
+            .filter(in_run)
+            .filter_map(|plan| plan["id"].as_str())
+            .max()
+            .map(str::to_owned),
+    })
 }
 
 /// The read of a window: `projection` with `rows`, the window's timeline rows in order, as its
 /// timeline renumbered from 0, those rows' items and `cards` (pending request cards outside them)
-/// as its turn items, and of its runs, attempts, nodes and subagents those the rows name and the
-/// live ones. `projection` needs only the nodes those name and their ancestors, and the live ones.
-fn read_of(projection: &Value, mut rows: Vec<Value>, cards: Vec<Value>) -> Value {
+/// as its turn items, and of every other collection what the rows name (their cohort), what is
+/// live, and what [`Kept`] keeps, as `getThreadSnapshotWindow` reads them. `projection` needs only
+/// the nodes those name and their ancestors, and the live ones.
+fn read_of(projection: &Value, mut rows: Vec<Value>, cards: Vec<Value>, kept: &Kept) -> Value {
     renumber(&mut rows);
-    let items: Vec<&Value> = rows.iter().map(item).collect();
+    let newest = kept.newest_item.as_ref().map(crate::wire_items::wire_item);
+    let mut items: Vec<&Value> = rows.iter().map(item).collect();
     let mut turn_items: Vec<Value> = items.iter().map(|&i| i.clone()).collect();
+    if let Some(newest) = &newest {
+        // A window reads the newest item even when the timeline does not show it.
+        if !items.iter().any(|i| i["id"] == newest["id"]) {
+            items.push(newest);
+            if !cards.iter().any(|card| card["id"] == newest["id"]) {
+                turn_items.push(newest.clone());
+            }
+        }
+    }
     turn_items.extend(cards);
     turn_items.sort_by(|a, b| {
         (a["ordinal"].as_u64(), a["id"].as_str()).cmp(&(b["ordinal"].as_u64(), b["id"].as_str()))
     });
 
-    // The cohort: what the read rows name, and what is live.
-    let cohort_runs: HashSet<String> = items
-        .iter()
-        .filter_map(|i| i["runId"].as_str().map(str::to_owned))
-        .collect();
-    let runs = array(projection, "runs");
-    let latest_run = runs
-        .iter()
-        .filter(|run| !(run["status"] == "queued" && run["queueHeld"] == true))
-        .max_by_key(|run| run["ordinal"].as_u64().unwrap_or(0))
-        .and_then(|run| run["id"].as_str());
-    let keep_run = |run: &Value| {
-        active(
-            run,
-            &["queued", "preparing", "starting", "running", "waiting"],
-        ) || run["id"]
-            .as_str()
-            .is_some_and(|id| cohort_runs.contains(id) || Some(id) == latest_run)
+    // The cohort: what the read rows name.
+    let cohort = |field: &str| -> HashSet<String> {
+        items
+            .iter()
+            .filter_map(|i| i[field].as_str().map(str::to_owned))
+            .collect()
     };
-    let kept_runs: Vec<Value> = runs.iter().filter(|run| keep_run(run)).cloned().collect();
+    let cohort_runs = cohort("runId");
+    let cohort_provider_threads = cohort("providerThreadId");
+    let cohort_provider_turns = cohort("providerTurnId");
+    let cohort_messages = cohort("messageId");
+    let cohort_plans = cohort("planId");
+    let cohort_checkpoints = cohort("checkpointId");
+    let cohort_handoffs = cohort("contextHandoffId");
+    let named =
+        |set: &HashSet<String>, value: &Value| value.as_str().is_some_and(|id| set.contains(id));
+    let latest_todo = kept.latest_todo.as_ref();
+    let runs = array(projection, "runs");
+    let live_run_ids: HashSet<&str> = runs
+        .iter()
+        .filter(|run| active(run, &LIVE_RUN))
+        .filter_map(|run| run["id"].as_str())
+        .collect();
+    // A todo list of a run that is no longer live.
+    let settled_todo = |record: &Value| {
+        record["kind"] == "todo_list"
+            && record["runId"]
+                .as_str()
+                .is_some_and(|run| !live_run_ids.contains(run))
+    };
+    let provider_run = latest_todo.and_then(|_| {
+        runs.iter()
+            .filter(|run| !run["providerThreadId"].is_null() && !run["startedAt"].is_null())
+            .max_by_key(|run| run["ordinal"].as_i64())
+            .and_then(|run| run["id"].as_str())
+    });
+    let kept_runs: Vec<Value> = runs
+        .iter()
+        .filter(|run| {
+            active(run, &LIVE_RUN)
+                || run["id"].as_str().is_some_and(|id| {
+                    cohort_runs.contains(id)
+                        || kept.presented_run.as_deref() == Some(id)
+                        || latest_todo.is_some_and(|todo| todo.run_id == id)
+                        || provider_run == Some(id)
+                })
+        })
+        .cloned()
+        .collect();
     let live = ["pending", "starting", "running", "waiting"];
     let attempts: Vec<Value> = array(projection, "attempts")
         .iter()
-        .filter(|a| {
-            active(a, &live) || a["runId"].as_str().is_some_and(|r| cohort_runs.contains(r))
-        })
+        .filter(|a| active(a, &live) || named(&cohort_runs, &a["runId"]))
         .cloned()
         .collect();
     let mut node_ids: HashSet<String> = HashSet::new();
@@ -758,7 +967,7 @@ fn read_of(projection: &Value, mut rows: Vec<Value>, cards: Vec<Value>) -> Value
         add(i["nodeId"].as_str());
     }
     for node in array(projection, "nodes") {
-        if active(node, &live) {
+        if active(node, &live) && !settled_todo(node) {
             add(node["id"].as_str());
         }
     }
@@ -766,13 +975,7 @@ fn read_of(projection: &Value, mut rows: Vec<Value>, cards: Vec<Value>) -> Value
         add(attempt["rootNodeId"].as_str());
     }
     for run in runs {
-        if active(
-            run,
-            &["queued", "preparing", "starting", "running", "waiting"],
-        ) || run["id"]
-            .as_str()
-            .is_some_and(|id| cohort_runs.contains(id))
-        {
+        if active(run, &LIVE_RUN) || named(&cohort_runs, &run["id"]) {
             add(run["rootNodeId"].as_str());
         }
     }
@@ -804,50 +1007,135 @@ fn read_of(projection: &Value, mut rows: Vec<Value>, cards: Vec<Value>) -> Value
             }
         }
     }
-    let nodes: Vec<Value> = array(projection, "nodes")
+    let keep = |key: &str, keep: &dyn Fn(&Value) -> bool| -> Value {
+        Value::Array(
+            array(projection, key)
+                .iter()
+                .filter(|r| keep(r))
+                .cloned()
+                .collect(),
+        )
+    };
+    let nodes = keep("nodes", &|n| named(&node_ids, &n["id"]));
+    let subagents = keep("subagents", &|s| {
+        active(s, &live) || named(&cohort_runs, &s["runId"]) || named(&node_ids, &s["parentNodeId"])
+    });
+    let provider_threads = keep("providerThreads", &|t| {
+        t["status"] == "active"
+            || named(&cohort_provider_threads, &t["id"])
+            || named(&node_ids, &t["ownerNodeId"])
+            || latest_todo.is_some_and(|todo| {
+                todo.provider_thread_id.is_some()
+                    && t["id"].as_str() == todo.provider_thread_id.as_deref()
+            })
+    });
+    let cohort_sessions: HashSet<String> = array(projection, "providerThreads")
         .iter()
-        .filter(|n| n["id"].as_str().is_some_and(|id| node_ids.contains(id)))
-        .cloned()
+        .filter(|t| named(&cohort_provider_threads, &t["id"]))
+        .filter_map(|t| t["providerSessionId"].as_str().map(str::to_owned))
         .collect();
-    let subagents: Vec<Value> = array(projection, "subagents")
+    let provider_sessions = keep("providerSessions", &|s| {
+        active(s, &["starting", "running", "waiting"]) || named(&cohort_sessions, &s["id"])
+    });
+    let provider_turns = keep("providerTurns", &|t| {
+        active(t, &["starting", "running", "waiting"])
+            || named(&cohort_provider_turns, &t["id"])
+            || named(&node_ids, &t["nodeId"])
+    });
+    let runtime_requests = keep("runtimeRequests", &|r| {
+        active(r, &["pending", "waiting"])
+            || named(&node_ids, &r["nodeId"])
+            || named(&cohort_provider_turns, &r["providerTurnId"])
+    });
+    let messages = keep("messages", &|m| {
+        named(&cohort_messages, &m["id"])
+            || m["runId"]
+                .as_str()
+                .is_some_and(|run| live_run_ids.contains(run))
+    });
+    let latest_plan = latest_todo.map(|todo| todo.plan_id.as_str());
+    let mut plans: Vec<Value> = array(projection, "plans")
         .iter()
-        .filter(|s| {
-            active(s, &live)
-                || s["runId"].as_str().is_some_and(|r| cohort_runs.contains(r))
-                || s["parentNodeId"]
-                    .as_str()
-                    .is_some_and(|n| node_ids.contains(n))
+        .filter(|plan| {
+            (plan["status"] == "active" && !settled_todo(plan))
+                || plan["id"].as_str() == latest_plan
+                || named(&cohort_plans, &plan["id"])
         })
         .cloned()
         .collect();
+    // The selected list last within its run (`ORDER BY` the run's last plan id for it).
+    plans.sort_by(|a, b| {
+        let key = |plan: &Value| {
+            let id = plan["id"].as_str().unwrap_or_default().to_owned();
+            if Some(id.as_str()) == latest_plan {
+                let last = latest_todo
+                    .and_then(|t| t.last_plan_id.clone())
+                    .unwrap_or_default();
+                (last, true)
+            } else {
+                (id, false)
+            }
+        };
+        key(a).cmp(&key(b))
+    });
+    let checkpoint_scopes = keep("checkpointScopes", &|s| {
+        named(&cohort_runs, &s["runId"]) || named(&node_ids, &s["nodeId"]) || s["kind"] == "manual"
+    });
+    // The diff of the last finished turn stays in reach while a long run is at work.
+    let last_ready = array(projection, "checkpoints")
+        .iter()
+        .filter(|c| c["status"] == "ready" && c["appRunOrdinal"].is_i64())
+        .max_by_key(|c| c["appRunOrdinal"].as_i64())
+        .and_then(|c| c["id"].as_str());
+    let checkpoints = keep("checkpoints", &|c| {
+        active(c, &["pending", "capturing"])
+            || (c["runId"].is_null() && c["ordinalWithinScope"] == 0 && c["status"] == "ready")
+            || (last_ready.is_some() && c["id"].as_str() == last_ready)
+            || named(&cohort_checkpoints, &c["id"])
+            || named(&cohort_runs, &c["runId"])
+            || named(&node_ids, &c["nodeId"])
+    });
+    let context_handoffs = keep("contextHandoffs", &|h| {
+        active(h, &["pending", "ready"]) || named(&cohort_handoffs, &h["id"])
+    });
+    let context_transfers = keep("contextTransfers", &|t| {
+        active(t, &["pending", "running", "waiting"])
+            || named(&cohort_runs, &t["targetRunId"])
+            || named(&cohort_handoffs, &t["contextHandoffId"])
+    });
     // The projection with these collections replaced, in its own field order. Only the other
     // fields are copied: a long thread's turn items and nodes are most of it.
-    let mut replaced: HashMap<&str, Value> = HashMap::from([
+    let mut replaced: Vec<(&str, Value)> = vec![
         ("runs", json!(kept_runs)),
         ("attempts", json!(attempts)),
-        ("nodes", json!(nodes)),
-        ("subagents", json!(subagents)),
+        ("nodes", nodes),
+        ("subagents", subagents),
+        ("providerSessions", provider_sessions),
+        ("providerThreads", provider_threads),
+        ("providerTurns", provider_turns),
+        ("runtimeRequests", runtime_requests),
+        ("messages", messages),
+        ("plans", json!(plans)),
         ("turnItems", json!(turn_items)),
+        ("checkpointScopes", checkpoint_scopes),
+        ("checkpoints", checkpoints),
+        ("contextHandoffs", context_handoffs),
+        ("contextTransfers", context_transfers),
         ("visibleTurnItems", json!(rows)),
-    ]);
+    ];
     let mut read = Map::new();
     for (key, value) in projection.as_object().into_iter().flatten() {
-        let value = replaced
-            .remove(key.as_str())
-            .unwrap_or_else(|| value.clone());
+        if key == KEPT_FIELD {
+            continue;
+        }
+        let value = match replaced.iter().position(|(k, _)| k == key) {
+            Some(index) => replaced.swap_remove(index).1,
+            None => value.clone(),
+        };
         read.insert(key.clone(), value);
     }
-    for key in [
-        "runs",
-        "attempts",
-        "nodes",
-        "subagents",
-        "turnItems",
-        "visibleTurnItems",
-    ] {
-        if let Some(value) = replaced.remove(key) {
-            read.insert(key.to_owned(), value);
-        }
+    for (key, value) in replaced {
+        read.insert(key.to_owned(), value);
     }
     Value::Object(read)
 }
@@ -915,7 +1203,12 @@ fn window_read(projection: &Value) -> Value {
         .filter(|i| i["id"].as_str().is_some_and(|id| !in_rows.contains(id)))
         .cloned()
         .collect();
-    read_of(projection, rows, cards)
+    read_of(
+        projection,
+        rows,
+        cards,
+        &Kept::from_value(&projection[KEPT_FIELD]),
+    )
 }
 
 /// [`bounded_snapshot`] of a window the database chose ([`window_read`]).
@@ -933,21 +1226,33 @@ pub(crate) fn bounded_read_of_window(projection: &Value, seq: u64) -> Value {
 
 /// A bounded snapshot's projection (`getThreadSnapshotWindow`, then
 /// `buildBoundedThreadProjection`), with the cursor to the turns before it and whether there are any.
-pub(crate) fn bounded_snapshot(projection: &Value, seq: u64) -> (Value, Option<String>, bool) {
-    bounded_projection(&snapshot_read(projection), seq)
+///
+/// `items` are every one of the thread's turn items as stored, shown or not.
+pub(crate) fn bounded_snapshot(
+    projection: &Value,
+    seq: u64,
+    items: &[Value],
+) -> (Value, Option<String>, bool) {
+    bounded_projection(
+        &snapshot_read(projection, &Kept::of(projection, items)),
+        seq,
+    )
 }
 
 /// What `orchestration.getThreadProjection` answers: the newest window of rows with no user-turn
 /// limit (`getThreadSnapshotWindow` with only `rowLimit`), bounded as a snapshot is
 /// (`buildBoundedThreadProjection`), so a client that reads a long thread this way gets its
 /// newest page, not the whole thread.
-pub(crate) fn bounded_read(projection: &Value, seq: u64) -> Value {
-    bounded_read_from(snapshot_read_with(projection, None), seq)
+pub(crate) fn bounded_read(projection: &Value, seq: u64, items: &[Value]) -> Value {
+    bounded_read_from(
+        snapshot_read_with(projection, None, &Kept::of(projection, items)),
+        seq,
+    )
 }
 
 fn bounded_read_from(mut read: Value, seq: u64) -> Value {
     // In the order the window's queries read them (no stream snapshot reorders these): attempts
-    // by run id then ordinal, nodes by id (their cohort's order), subagents by start, then id.
+    // by run id then ordinal, nodes by start then id (their cohort's order), subagents by start, then id.
     let text = |value: &Value, key: &str| value[key].as_str().unwrap_or_default().to_owned();
     if let Some(attempts) = read["attempts"].as_array_mut() {
         attempts.sort_by_key(|a| {
@@ -959,7 +1264,7 @@ fn bounded_read_from(mut read: Value, seq: u64) -> Value {
         });
     }
     if let Some(nodes) = read["nodes"].as_array_mut() {
-        nodes.sort_by_key(|n| text(n, "id"));
+        nodes.sort_by_key(|n| (text(n, "startedAt"), text(n, "id")));
     }
     if let Some(subagents) = read["subagents"].as_array_mut() {
         subagents.sort_by_key(|s| (text(s, "startedAt"), text(s, "id")));
@@ -1034,7 +1339,8 @@ mod tests {
         let rows = turns(34);
         let projection = json!({"thread": {"id": "thread:t"}, "visibleTurnItems": rows,
             "turnItems": [], "messages": [], "plans": [], "contextHandoffs": [], "runs": []});
-        let (bounded, cursor, more) = bounded_snapshot(&projection, 3);
+        let (bounded, cursor, more) =
+            bounded_snapshot(&projection, 3, array(&projection, "turnItems"));
         assert!(more);
         let cursor = decode_cursor(&cursor.unwrap()).unwrap();
         assert_eq!((cursor.si.as_str(), cursor.p), ("item:48", 4));
