@@ -979,14 +979,15 @@ pub(super) async fn run(
 /// dropped turn's prompt, or the first prompt for the thread's start), the fork must hold
 /// exactly the messages before it, and it gets the thread's permission rules. The retained
 /// session is read back as the reference's snapshot does. Returns the fork, the native thread
-/// the conversation goes on in, when one was made.
+/// the conversation goes on in, when one was made, and the conversation's head: the target turn
+/// (none for the thread's start).
 pub(super) async fn rollback(
     spec: TurnSpec,
     provider: ProviderTurn,
     rewind: crate::workspace::ProviderRewind,
     sessions: Arc<Sessions>,
     log: super::ProviderEventLog,
-) -> Result<Option<String>, String> {
+) -> Result<crate::workspace::ProviderRewound, String> {
     let _ = log;
     let thread = provider.app_thread_id.clone();
     let launch = launch_key(&spec, &provider);
@@ -996,7 +997,7 @@ pub(super) async fn rollback(
         .open_session(&provider.instance_id, &spec, &provider)
         .is_some()
     {
-        return Ok(None);
+        return Ok(crate::workspace::ProviderRewound::default());
     }
     let mut oc = match sessions.take(&thread, &launch).await {
         Some(oc) => oc,
@@ -1014,7 +1015,7 @@ pub(super) async fn rollback(
             )
             .await?;
             let status::TurnConnection::V1(server) = connection else {
-                return Ok(None);
+                return Ok(crate::workspace::ProviderRewound::default());
             };
             let (oc, resumed) = open(&spec, &provider, launch, server, None)
                 .await
@@ -1032,7 +1033,14 @@ pub(super) async fn rollback(
         oc.permission = permission_rules(provider.runtime_mode());
     }
     sessions.keep(thread, oc);
-    result
+    result.map(|native_thread| crate::workspace::ProviderRewound {
+        native_thread,
+        head: Some(if rewind.thread_start {
+            None
+        } else {
+            rewind.target_ref.clone()
+        }),
+    })
 }
 
 async fn rewind_session(

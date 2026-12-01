@@ -16,8 +16,8 @@ const ATTEMPTS: u32 = 5;
 
 pub(crate) async fn execute(state: Arc<AppState>, effect: CheckpointRestore) {
     // The provider's conversation first, then the files (the reference's order).
-    let native_thread = match rewind_provider(&state, &effect).await {
-        Ok(native_thread) => native_thread,
+    let rewound = match rewind_provider(&state, &effect).await {
+        Ok(rewound) => rewound,
         Err(error) => {
             tracing::warn!(thread = %effect.thread_id, %error, "provider conversation rollback failed");
             fail(&state, &effect, ROLLBACK_FAILED_MESSAGE.to_owned()).await;
@@ -49,7 +49,8 @@ pub(crate) async fn execute(state: Arc<AppState>, effect: CheckpointRestore) {
             thread_id: effect.thread_id.clone(),
             target: effect.target,
             at: crate::now(),
-            native_thread,
+            native_thread: rewound.native_thread,
+            provider_head: rewound.head.map(|head| crate::ProviderHead { head }),
         })
         .await;
 }
@@ -105,6 +106,21 @@ fn opencode_boundary(thread: &crate::Thread, target: u64, native_thread: &str) -
         })
 }
 
+/// The native ref of the target run's provider turn: the conversation's head after the rewind.
+fn target_turn_ref(thread: &crate::Thread, target: u64) -> Option<String> {
+    let run = thread
+        .runs
+        .get(usize::try_from(target).ok()?.checked_sub(1)?)?;
+    thread
+        .provider
+        .runs
+        .get(&run.id)?
+        .native_turn_ref
+        .as_ref()?["nativeId"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Whether any run after the target ended: the rollback has turns to drop (`runsToRollback`).
 fn runs_to_roll_back(thread: &crate::Thread, target: u64) -> bool {
     thread.runs.iter().enumerate().any(|(index, run)| {
@@ -123,12 +139,12 @@ fn runs_to_roll_back(thread: &crate::Thread, target: u64) -> bool {
 async fn rewind_provider(
     state: &Arc<AppState>,
     effect: &CheckpointRestore,
-) -> Result<Option<String>, String> {
+) -> Result<crate::workspace::ProviderRewound, String> {
     let settings = state.settings.internal().map_err(|e| e.to_string())?;
     let (spec, rewind) = {
         let store = state.store.read().await;
         let Some(thread) = store.threads.get(&effect.thread_id) else {
-            return Ok(None);
+            return Ok(crate::workspace::ProviderRewound::default());
         };
         let Ok(Some((provider, env))) = crate::provider_state::thread_provider_turn(
             &settings,
@@ -138,7 +154,7 @@ async fn rewind_provider(
             &state.oauth,
             state.mcp_endpoint.get().map(String::as_str),
         ) else {
-            return Ok(None);
+            return Ok(crate::workspace::ProviderRewound::default());
         };
         let native = provider.resume.clone().unwrap_or_default();
         let rewind = match provider.driver.as_str() {
@@ -152,9 +168,10 @@ async fn rewind_provider(
                     turns: 1,
                     boundary: opencode_boundary(thread, effect.target, &native),
                     thread_start: effect.target == 0,
+                    target_ref: target_turn_ref(thread, effect.target),
                 }
             }
-            _ => return Ok(None),
+            _ => return Ok(crate::workspace::ProviderRewound::default()),
         };
         let env_remove = if state.settings.policy.summary().is_some() {
             vec!["T3CODE_CODEX_LAUNCH_ARGS".into()]
@@ -171,7 +188,7 @@ async fn rewind_provider(
         (spec, rewind)
     };
     if rewind.turns == 0 {
-        return Ok(None);
+        return Ok(crate::workspace::ProviderRewound::default());
     }
     let mut last = String::new();
     for attempt in 0..ATTEMPTS {
@@ -182,7 +199,7 @@ async fn rewind_provider(
             .rollback_provider_thread(spec.clone(), rewind.clone())
             .await
         {
-            Ok(native_thread) => return Ok(native_thread),
+            Ok(rewound) => return Ok(rewound),
             Err(error) => last = error,
         }
     }

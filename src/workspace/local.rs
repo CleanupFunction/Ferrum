@@ -299,7 +299,7 @@ impl Workspace for LocalWorkspace {
         &'a self,
         spec: TurnSpec,
         rewind: crate::workspace::ProviderRewind,
-    ) -> WorkspaceFuture<'a, Result<Option<String>, String>> {
+    ) -> WorkspaceFuture<'a, Result<crate::workspace::ProviderRewound, String>> {
         crate::local_services::provider_turns::rollback(&self.providers, spec, rewind).boxed()
     }
     fn provider_models<'a>(

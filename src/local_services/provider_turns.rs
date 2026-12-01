@@ -223,7 +223,7 @@ pub(crate) async fn rollback(
     processes: &ProviderProcesses,
     spec: TurnSpec,
     rewind: crate::workspace::ProviderRewind,
-) -> Result<Option<String>, String> {
+) -> Result<crate::workspace::ProviderRewound, String> {
     let provider = spec
         .provider
         .clone()
@@ -237,7 +237,7 @@ pub(crate) async fn rollback(
             &processes.events,
         )
         .await
-        .map(|()| None),
+        .map(|()| crate::workspace::ProviderRewound::default()),
         crate::workspace::provider::OPENCODE => {
             opencode::rollback(
                 spec.clone(),

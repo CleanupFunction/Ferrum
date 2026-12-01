@@ -143,13 +143,19 @@ def opencode_rewind_requests(log):
 
 
 def provider_thread(current):
-    """The active provider thread's native session and conversation head."""
+    """The active provider thread's native session and conversation head: the head by the run whose
+    provider turn it names (its native ref), as "turn N"."""
     active = (current.get("thread") or {}).get("activeProviderThreadId")
+    ordinals = {run.get("id"): run.get("ordinal") for run in current.get("runs", [])}
+    attempts = {attempt.get("id"): ordinals.get(attempt.get("runId")) for attempt in current.get("attempts", [])}
+    turns = {(turn.get("nativeTurnRef") or {}).get("nativeId"): attempts.get(turn.get("runAttemptId"))
+             for turn in current.get("providerTurns", [])}
     for record in current.get("providerThreads", []):
         if record.get("id") == active:
-            head = record.get("nativeConversationHeadRef") or {}
+            head = (record.get("nativeConversationHeadRef") or {}).get("nativeId")
             return {"nativeThreadRef": (record.get("nativeThreadRef") or {}).get("nativeId"),
-                    "nativeConversationHeadRef": "<prompt>" if head.get("nativeId") else head.get("nativeId")}
+                    "nativeConversationHeadRef": None if head is None
+                    else f"turn {turns[head]}" if turns.get(head) else "<another id>"}
     return None
 
 

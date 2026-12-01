@@ -249,6 +249,13 @@ pub struct CheckpointRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
 }
+/// A provider thread's conversation head after a rollback (see
+/// [`Event::ConversationRolledBack`]).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProviderHead {
+    pub head: Option<String>,
+}
+
 /// A checkpoint of one of the repositories a thread works in besides its own folder (the
 /// reference's `manual` checkpoint scope with a `repositoryPath`), recorded only for runs that
 /// changed it.
@@ -453,6 +460,10 @@ pub enum Event {
         /// it (OpenCode forks its session at the rewind boundary).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         native_thread: Option<String>,
+        /// The conversation's head after it (`nativeConversationHeadRef`), when the provider's
+        /// rewind named one (`head: None` clears it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_head: Option<ProviderHead>,
     },
     /// A nested repository's checkpoint (see [`RepositoryCheckpoint`]).
     RepositoryCheckpointCaptured {
@@ -991,6 +1002,7 @@ impl Store {
                 target,
                 at,
                 native_thread,
+                provider_head,
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     // Later turns resume the conversation the rollback left.
@@ -1001,6 +1013,11 @@ impl Store {
                         if let Some(record) = thread.provider.thread.as_mut() {
                             record.native_id = Some(native.clone());
                         }
+                    }
+                    if let (Some(provider_head), Some(record)) =
+                        (provider_head, thread.provider.thread.as_mut())
+                    {
+                        record.conversation_head = provider_head.head.clone();
                     }
                     for (index, run) in thread.runs.iter_mut().enumerate() {
                         if index as u64 + 1 > *target
