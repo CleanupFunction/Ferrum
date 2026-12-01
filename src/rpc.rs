@@ -2798,9 +2798,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     &thread.snapshot_projection_of(window),
                     sequence,
                 ),
-                None => {
-                    crate::thread_history::bounded_read(&thread.snapshot_projection(), sequence)
-                }
+                None => thread.with_stored_turn_items(|items| {
+                    crate::thread_history::bounded_read(
+                        &thread.snapshot_projection(),
+                        sequence,
+                        items,
+                    )
+                }),
             }
         }
         "orchestration.getTurnDiff" => {

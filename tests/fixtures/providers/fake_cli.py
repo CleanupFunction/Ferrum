@@ -14,7 +14,10 @@ arguments (or that has none), and whose envContains {NAME: part} parts are
 all in those variables (a delegated child's T3CODE_THREAD_ID, say), plays. A variant may name another scenario file
 in this directory ("scenario": "claude_turn.json") to play its steps instead.
 With "repeat": true (on the scenario or the variant) the steps play again
-from the start after the last, so one long-lived CLI answers every prompt.
+from the start after the last, so one long-lived CLI answers every prompt; with
+"repeatFrom": N on the scenario, from step N instead (so setup steps play once).
+"$round" in a string sent becomes how many times the steps have wrapped (0 on
+the first pass), so each repeated turn's ids differ.
 Steps:
 
   {"expect": "turn/start"}   read until a message whose method, type or
@@ -509,6 +512,8 @@ def claude_session():
 
 
 def fill(value):
+    if isinstance(value, str) and "$round" in value:
+        value = value.replace("$round", str(rounds))
     if isinstance(value, str):
         if value == "$id":
             return remembered.get("id")
@@ -553,18 +558,27 @@ def load(name):
 
 
 index = 0
+repeat_from = int(scenario.get("repeatFrom", 0))
+rounds = 0
+# The steps wrapped: the next step taken starts the next round.
+wrapped = False
 # The steps a branchOnUser case with "resume" returns to once its own end.
 resumes = []
 while index < len(steps) or resumes:
     if index >= len(steps):
         steps, index = resumes.pop()
         if index >= len(steps) and repeat:
-            index = 0
+            index = repeat_from
+            wrapped = True
         continue
+    if wrapped:
+        rounds += 1
+        wrapped = False
     step = steps[index]
     index += 1
     if index >= len(steps) and repeat and not resumes:
-        index = 0
+        index = repeat_from
+        wrapped = True
     if "branch" in step:
         while True:
             message = receive()

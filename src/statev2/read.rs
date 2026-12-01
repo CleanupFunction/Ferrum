@@ -266,6 +266,126 @@ fn row_key(item: &Value) -> (i64, String) {
     )
 }
 
+/// `isIdleCompactionMessage`: whether the message `alias` is an idle compaction's `/compact`.
+fn idle_compaction(alias: &str) -> String {
+    format!(
+        "({alias}.role = 'user'
+        AND lower(trim(json_extract({alias}.payload_json, '$.text'),
+          char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199,
+            8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279))) = '/compact'
+        AND coalesce(json_array_length({alias}.payload_json, '$.attachments'), 0) = 0
+        AND (json_extract({alias}.payload_json, '$.idleCompaction') IS NOT NULL
+          OR (json_extract({alias}.payload_json, '$.createdBy') = 'agent'
+            AND json_extract({alias}.payload_json, '$.creationSource') = 'server')))"
+    )
+}
+
+/// `isSilentShellRun`: whether the run `alias` was an idle compaction that did not fail.
+fn silent_run(alias: &str) -> String {
+    format!(
+        "({alias}.status <> 'failed'
+        AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages prompt
+          WHERE prompt.message_id = json_extract({alias}.payload_json, '$.userMessageId')
+            AND {})
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items compaction
+          WHERE compaction.thread_id = {alias}.thread_id AND compaction.run_id = {alias}.run_id
+            AND compaction.type = 'compaction' AND compaction.status = 'failed'))",
+        idle_compaction("prompt")
+    )
+}
+
+/// What a window keeps besides its rows' cohort (`thread_history::Kept`), as the reference reads
+/// it: the run the shell presents (`presentedShellRunId`) and the latest todo list
+/// (`latestTodoList`).
+fn window_kept(
+    conn: &Connection,
+    thread_id: &str,
+) -> rusqlite::Result<crate::thread_history::Kept> {
+    let presented = format!(
+        "SELECT candidate.run_id FROM orchestration_v2_projection_runs candidate
+        WHERE candidate.thread_id = ?1
+          AND NOT (candidate.status = 'queued'
+            AND json_extract(candidate.payload_json, '$.queueHeld') IS 1)
+          AND NOT (candidate.status = 'cancelled'
+            AND json_extract(candidate.payload_json, '$.startedAt') IS NULL
+            AND candidate.completed_at IS NOT NULL
+            AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs earlier
+              WHERE earlier.thread_id = candidate.thread_id
+                AND earlier.ordinal < candidate.ordinal
+                AND earlier.status <> 'queued'
+                AND NOT {}
+                AND (earlier.completed_at IS NULL
+                  OR julianday(earlier.completed_at) >= julianday(candidate.completed_at))))
+          AND NOT {}
+        ORDER BY candidate.ordinal DESC, candidate.run_id DESC
+        LIMIT 1",
+        silent_run("earlier"),
+        silent_run("candidate")
+    );
+    let presented_run = conn
+        .prepare_cached(&presented)?
+        .query_row([thread_id], |row| row.get::<_, String>(0))
+        .optional()?;
+    let latest_todo = conn
+        .prepare_cached(
+            "WITH latest_owner AS MATERIALIZED (
+              SELECT plan.plan_id, owner.run_id, owner.provider_thread_id
+              FROM orchestration_v2_projection_plans AS plan
+              INNER JOIN orchestration_v2_projection_runs AS owner
+                ON owner.thread_id = plan.thread_id AND owner.run_id = plan.run_id
+              WHERE plan.thread_id = ?1
+                AND plan.kind = 'todo_list' AND plan.status <> 'superseded'
+              ORDER BY owner.ordinal DESC, plan.plan_id DESC
+              LIMIT 1
+            )
+            SELECT COALESCE(CASE WHEN EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_plans
+              WHERE thread_id = ?1 AND run_id = owner.run_id
+                AND kind = 'todo_list' AND status <> 'superseded'
+                AND plan_id <> owner.plan_id
+            ) THEN (
+              SELECT plan.plan_id
+              FROM orchestration_v2_projection_turn_items AS item
+              CROSS JOIN orchestration_v2_projection_plans AS plan
+                ON plan.plan_id = json_extract(item.payload_json, '$.planId')
+              WHERE item.run_id = owner.run_id AND item.thread_id = ?1
+                AND item.type = 'todo_list'
+                AND plan.run_id = owner.run_id AND plan.thread_id = ?1
+                AND plan.kind = 'todo_list' AND plan.status <> 'superseded'
+              ORDER BY item.ordinal DESC
+              LIMIT 1
+            ) END, owner.plan_id) AS plan_id, owner.run_id, owner.provider_thread_id,
+            (
+              SELECT MAX(plan_id) FROM orchestration_v2_projection_plans
+              WHERE thread_id = ?1 AND run_id = owner.run_id
+            ) AS last_plan_id
+            FROM latest_owner AS owner",
+        )?
+        .query_row([thread_id], |row| {
+            Ok(crate::thread_history::LatestTodo {
+                plan_id: row.get(0)?,
+                run_id: row.get(1)?,
+                provider_thread_id: row.get(2)?,
+                last_plan_id: row.get(3)?,
+            })
+        })
+        .optional()?;
+    let newest_item = conn
+        .prepare_cached(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ?1 ORDER BY ordinal DESC, turn_item_id DESC LIMIT 1",
+        )?
+        .query_row([thread_id], |row| row.get::<_, String>(0))
+        .optional()?
+        .map(|text| decode(&text))
+        .transpose()?;
+    Ok(crate::thread_history::Kept {
+        presented_run,
+        latest_todo,
+        newest_item,
+    })
+}
+
 /// One thread's `window` (`getThreadSnapshotWindow`), chosen here as the database's queries choose
 /// it, `None` when the database has no row for the thread. Only the window's timeline rows are
 /// read: the anchors that start turns choose where it starts, its rows are read newest first up to
@@ -413,9 +533,10 @@ pub(crate) fn thread_window(
             }
         }
     }
+    let kept_too = window_kept(conn, thread_id)?;
     // The nodes the window's records can name, their ancestors, and the live ones.
     let mut named: HashSet<&str> = HashSet::new();
-    for item in items.iter().chain(&cards) {
+    for item in items.iter().chain(&cards).chain(&kept_too.newest_item) {
         named.extend(item["nodeId"].as_str());
     }
     for (key, field) in [
@@ -451,6 +572,7 @@ pub(crate) fn thread_window(
         projection,
         cards,
         message_ordinals,
+        kept: kept_too,
     }))
 }
 

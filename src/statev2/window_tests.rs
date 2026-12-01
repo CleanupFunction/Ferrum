@@ -9,11 +9,13 @@ use serde_json::{json, Value};
 
 /// What `window` answers from the whole thread's records (`statev2::read` shape).
 fn whole_answer(thread_id: &str, records: Value, window: Window) -> Value {
+    let items = records["turnItems"].as_array().cloned().unwrap_or_default();
     let projection = crate::thread_projection::wire_projection_of(thread_id, records);
     match window {
-        Window::Read => crate::thread_history::bounded_read(&projection, 7),
+        Window::Read => crate::thread_history::bounded_read(&projection, 7, &items),
         Window::Snapshot => {
-            let (bounded, cursor, more) = crate::thread_history::bounded_snapshot(&projection, 7);
+            let (bounded, cursor, more) =
+                crate::thread_history::bounded_snapshot(&projection, 7, &items);
             json!([bounded, cursor, more])
         }
     }
