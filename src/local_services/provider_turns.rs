@@ -216,6 +216,33 @@ pub(crate) async fn list_models(spec: TurnSpec) -> anyhow::Result<Vec<serde_json
     codex::list_models(&spec, &provider).await
 }
 
+/// Rewinds the provider thread a turn of `spec` would resume by its last `num_turns` turns,
+/// as the reference's rollback does. Only Codex is rewound here.
+pub(crate) async fn rollback(
+    processes: &ProviderProcesses,
+    spec: TurnSpec,
+    num_turns: u32,
+) -> Result<(), String> {
+    let provider = spec
+        .provider
+        .clone()
+        .ok_or_else(|| "The rollback names no provider.".to_owned())?;
+    if provider.driver != CODEX {
+        return Err(format!(
+            "Rolling back a {} conversation is not supported yet.",
+            provider.driver
+        ));
+    }
+    codex::rollback(
+        &processes.codex,
+        &spec,
+        &provider,
+        num_turns,
+        &processes.events,
+    )
+    .await
+}
+
 /// Where a turn's events go.
 #[derive(Clone)]
 pub(crate) struct Sink {

@@ -541,18 +541,7 @@ impl Session {
     }
 
     async fn initialize(&mut self) -> Result<(), Failed> {
-        self.request(
-            "initialize",
-            json!({
-                "clientInfo": {"name": "T3 Code", "title": "T3 Code", "version": SERVER_VERSION},
-                "capabilities": {
-                    "experimentalApi": true,
-                    "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}},
-                    "optOutNotificationMethods": ["turn/diff/updated"],
-                },
-            }),
-        )
-        .await?;
+        self.request("initialize", initialize_params()).await?;
         self.notify("initialized").await
     }
 
@@ -562,38 +551,7 @@ impl Session {
         provider: &ProviderTurn,
     ) -> Result<TurnEnd, Failed> {
         let model = (!provider.model.trim().is_empty()).then(|| provider.model.clone());
-        // The turn carries the runtime policy, as the reference sends it; the
-        // thread carries the reference's thread config, with the app thread
-        // the CLI's shells report as theirs.
-        let mut config = json!({
-            "tools.update_plan.enabled": true,
-            "mcp_optional_startup_grace_ms": 10_000,
-            "features.concurrent_reasoning_summaries": true,
-        });
-        if !provider.app_thread_id.is_empty() {
-            config["shell_environment_policy.set.T3CODE_THREAD_ID"] = json!(provider.app_thread_id);
-        }
-        if let Some(mcp) = &provider.mcp {
-            // Only T3's servers, so MCP servers from the launch arguments survive.
-            let server = json!({
-                "url": mcp.url,
-                "tool_timeout_sec": T3_MCP_TOOL_TIMEOUT_SEC,
-                "http_headers": {"Authorization": mcp.authorization},
-            });
-            let mut all = server.clone();
-            all["disabled_tools"] = json!(DIRECT_ONLY_T3_TOOLS);
-            config["mcp_servers.t3-code"] = all;
-            // Code Mode runs a blocking wait as a nested call the model keeps
-            // polling; a direct-only registration makes it a plain tool call.
-            let mut direct = server;
-            direct["enabled_tools"] = json!(DIRECT_ONLY_T3_TOOLS);
-            direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
-            config["mcp_servers.t3-code-direct"] = direct;
-        }
-        let mut thread_params = json!({"config": config, "cwd": spec.cwd});
-        if let Some(model) = &model {
-            thread_params["model"] = json!(model);
-        }
+        let thread_params = thread_params(spec, provider);
         let mut resumed = false;
         let mut thread = None;
         // The prompt the turn sends: a thread Codex no longer has starts over
@@ -2015,6 +1973,176 @@ fn retry_progress(message: &str) -> Option<(u64, u64)> {
         i = end;
     }
     None
+}
+
+/// `initialize`'s params, as the reference opens an app-server.
+fn initialize_params() -> Value {
+    json!({
+        "clientInfo": {"name": "T3 Code", "title": "T3 Code", "version": SERVER_VERSION},
+        "capabilities": {
+            "experimentalApi": true,
+            "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}},
+            "optOutNotificationMethods": ["turn/diff/updated"],
+        },
+    })
+}
+
+/// What `thread/start` and `thread/resume` carry: the reference's thread config, with the app
+/// thread the CLI's shells report as theirs, the folder and the model. The turn carries the
+/// runtime policy, as the reference sends it.
+fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
+    let model = (!provider.model.trim().is_empty()).then(|| provider.model.clone());
+    let mut config = json!({
+        "tools.update_plan.enabled": true,
+        "mcp_optional_startup_grace_ms": 10_000,
+        "features.concurrent_reasoning_summaries": true,
+    });
+    if !provider.app_thread_id.is_empty() {
+        config["shell_environment_policy.set.T3CODE_THREAD_ID"] = json!(provider.app_thread_id);
+    }
+    if let Some(mcp) = &provider.mcp {
+        // Only T3's servers, so MCP servers from the launch arguments survive.
+        let server = json!({
+            "url": mcp.url,
+            "tool_timeout_sec": T3_MCP_TOOL_TIMEOUT_SEC,
+            "http_headers": {"Authorization": mcp.authorization},
+        });
+        let mut all = server.clone();
+        all["disabled_tools"] = json!(DIRECT_ONLY_T3_TOOLS);
+        config["mcp_servers.t3-code"] = all;
+        // Code Mode runs a blocking wait as a nested call the model keeps
+        // polling; a direct-only registration makes it a plain tool call.
+        let mut direct = server;
+        direct["enabled_tools"] = json!(DIRECT_ONLY_T3_TOOLS);
+        direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
+        config["mcp_servers.t3-code-direct"] = direct;
+    }
+    let mut thread_params = json!({"config": config, "cwd": spec.cwd});
+    if let Some(model) = &model {
+        thread_params["model"] = json!(model);
+    }
+    thread_params
+}
+
+/// Rewinds the provider thread the turn of `spec` would resume by its last `num_turns` turns,
+/// as the reference's rollback does (`revertCodexThread`): `thread/read` (its history must be
+/// paginated), `thread/resume` when Codex no longer has it loaded, then `thread/turns/list`
+/// newest first for the turns to drop and `thread/revert` before the oldest of them. Nothing
+/// is sent for no turns. On the turns' shared app-server, started if it has none.
+pub(super) async fn rollback(
+    servers: &std::sync::Arc<super::codex_server::Registry>,
+    spec: &TurnSpec,
+    provider: &ProviderTurn,
+    num_turns: u32,
+    log: &crate::local_services::provider_event_log::ProviderEventLog,
+) -> Result<(), String> {
+    if num_turns == 0 {
+        return Ok(());
+    }
+    let thread = provider
+        .resume
+        .clone()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "The provider thread has no Codex thread to roll back.".to_owned())?;
+    let mut cli = super::codex_server::acquire(servers, spec, provider, log)
+        .map_err(|error| format!("Failed to spawn Codex App Server process: {error}"))?;
+    let server = cli.server.clone();
+    {
+        let mut initialized = server.initialized.lock().await;
+        if !*initialized {
+            call(&mut cli, "initialize", initialize_params()).await?;
+            cli.write(&json!({"method": "initialized"}))
+                .await
+                .map_err(|e| e.to_string())?;
+            *initialized = true;
+        }
+    }
+    let read = call(
+        &mut cli,
+        "thread/read",
+        json!({"threadId": thread, "includeTurns": false}),
+    )
+    .await?;
+    if read["thread"]["historyMode"] != "paginated" {
+        return Err("Codex keeps this thread's history in a form it cannot roll back.".into());
+    }
+    if read["thread"]["status"]["type"] == "notLoaded" {
+        let mut params = thread_params(spec, provider);
+        params["threadId"] = json!(thread);
+        params["excludeTurns"] = json!(true);
+        call(&mut cli, "thread/resume", params).await?;
+    }
+    let mut remaining = num_turns;
+    let mut before = None;
+    let mut cursor = Value::Null;
+    let mut visited = Vec::new();
+    while remaining > 0 {
+        if visited.contains(&cursor) {
+            return Err("Thread history pagination repeated a cursor.".into());
+        }
+        visited.push(cursor.clone());
+        let page = call(
+            &mut cli,
+            "thread/turns/list",
+            json!({"threadId": thread, "cursor": cursor, "limit": remaining.min(100),
+                "sortDirection": "desc", "itemsView": "summary"}),
+        )
+        .await?;
+        for turn in page["data"].as_array().into_iter().flatten() {
+            before = turn["id"].as_str().map(str::to_owned);
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    match before {
+        Some(before) => call(
+            &mut cli,
+            "thread/revert",
+            json!({"threadId": thread, "beforeTurnId": before}),
+        )
+        .await
+        .map(|_| ()),
+        None => call(
+            &mut cli,
+            "thread/read",
+            json!({"threadId": thread, "includeTurns": false}),
+        )
+        .await
+        .map(|_| ()),
+    }
+}
+
+/// A request on `cli` outside a turn: its reply, with whatever else arrives meanwhile left.
+async fn call(
+    cli: &mut super::codex_server::Conn,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let id = cli.next_id();
+    cli.write(&json!({"id": id, "method": method, "params": params}))
+        .await
+        .map_err(|e| e.to_string())?;
+    while let Some(line) = cli.next_line().await {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message.get("method").is_none() && message["id"].as_u64() == Some(id) {
+            return match message.get("error") {
+                Some(error) => Err(error["message"]
+                    .as_str()
+                    .unwrap_or("Codex refused the request.")
+                    .to_owned()),
+                None => Ok(message["result"].clone()),
+            };
+        }
+    }
+    Err("Codex App Server exited.".into())
 }
 
 #[cfg(test)]

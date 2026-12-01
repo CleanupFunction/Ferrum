@@ -12,7 +12,9 @@ Flows:
 - rewind to turn 1: `restoreFiles` omitted.
 - rewind to turn 1 without files: `restoreFiles: false`: the files stay.
 
-Compared after the rollback settles: the dispatch reply, the files in the worktree, the runs'
+Compared after the rollback settles: the requests that rewound the fake Codex's own thread
+(`thread/read`, `thread/resume`, `thread/turns/list`, `thread/revert`, with what they named),
+the dispatch reply, the files in the worktree, the runs'
 statuses, the checkpoints' statuses (from the first turn's on; a worktree thread's thread-start
 baseline is a separate gap), the active provider thread's `lastRunOrdinal`, the runs whose items
 the served timeline keeps, and the thread's rollback fields. All data is fake: temporary homes,
@@ -96,7 +98,31 @@ def summary(current):
     }
 
 
-def flow(server, root, restore_files):
+REWIND_METHODS = ("thread/read", "thread/resume", "thread/turns/list", "thread/revert")
+
+
+def rewind_requests(log):
+    """The requests the server sent the fake Codex to rewind its thread, in order, with the
+    params that say how (ids masked to their role)."""
+    out = []
+    if not Path(log).exists():
+        return out
+    for line in Path(log).read_text().splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict) or message.get("method") not in REWIND_METHODS:
+            continue
+        params = message.get("params") or {}
+        out.append({"method": message["method"],
+                    **{key: params.get(key) for key in ("includeTurns", "excludeTurns", "cursor", "limit",
+                                                        "sortDirection", "itemsView", "beforeTurnId")
+                       if key in params}})
+    return out
+
+
+def flow(server, root, restore_files, log=None):
     folder = root / "projects" / "app"
     project_repository(folder)
     http(server.url, "POST", "/api/projects/mutate", encode({
@@ -128,15 +154,16 @@ def flow(server, root, restore_files):
     time.sleep(0.5)
     final = projection(server)
     record["after the rollback"] = {"files": files(worktree), **summary(final)}
+    record["provider rewind requests"] = rewind_requests(log)
     return record
 
 
-def rewind(server, root):
-    return flow(server, root, None)
+def rewind(server, root, log):
+    return flow(server, root, None, log)
 
 
-def rewind_without_files(server, root):
-    return flow(server, root, False)
+def rewind_without_files(server, root, log):
+    return flow(server, root, False, log)
 
 
 FLOWS = (("rewind to turn 1", rewind), ("rewind to turn 1 without files", rewind_without_files))
@@ -169,7 +196,7 @@ def start(stack, side, name, command, tmp):
            "FAKE_PROVIDER_SCENARIO": str(scenario(tmp, f"{side}-{name}")),
            "PATH": os.pathsep.join([str(fake_bin), path_without(PROVIDER_CLIS | RELAY_TOOLS, tmp / f"{side}-{name}-hidden")])}
     root = tmp / side / name
-    return Server(stack, command, root, secrets.token_urlsafe(32), secrets.token_bytes(32), env), root
+    return Server(stack, command, root, secrets.token_urlsafe(32), secrets.token_bytes(32), env), root, log
 
 
 def main():
@@ -186,8 +213,8 @@ def main():
             record = {}
             for name, run in FLOWS:
                 with ExitStack() as stack:
-                    server, root = start(stack, side, name.replace(" ", "-"), command, tmp)
-                    record.update({f"{name}: {key}": value for key, value in run(server, root).items()})
+                    server, root, log = start(stack, side, name.replace(" ", "-"), command, tmp)
+                    record.update({f"{name}: {key}": value for key, value in run(server, root, log).items()})
             results[side] = mask(record, tmp)
     if args.dump:
         args.dump.write_text(json.dumps(results, indent=1, sort_keys=True))
