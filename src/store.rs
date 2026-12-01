@@ -449,6 +449,10 @@ pub enum Event {
         thread_id: String,
         target: u64,
         at: u64,
+        /// The native thread the provider's conversation went on in, when its rollback moved
+        /// it (OpenCode forks its session at the rewind boundary).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_thread: Option<String>,
     },
     /// A nested repository's checkpoint (see [`RepositoryCheckpoint`]).
     RepositoryCheckpointCaptured {
@@ -986,8 +990,18 @@ impl Store {
                 thread_id,
                 target,
                 at,
+                native_thread,
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
+                    // Later turns resume the conversation the rollback left.
+                    if let Some(native) = native_thread {
+                        if let Some(current) = thread.provider.native_thread.as_mut() {
+                            current.id = native.clone();
+                        }
+                        if let Some(record) = thread.provider.thread.as_mut() {
+                            record.native_id = Some(native.clone());
+                        }
+                    }
                     for (index, run) in thread.runs.iter_mut().enumerate() {
                         if index as u64 + 1 > *target
                             && matches!(

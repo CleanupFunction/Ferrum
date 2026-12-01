@@ -16,11 +16,14 @@ const ATTEMPTS: u32 = 5;
 
 pub(crate) async fn execute(state: Arc<AppState>, effect: CheckpointRestore) {
     // The provider's conversation first, then the files (the reference's order).
-    if let Err(error) = rewind_provider(&state, &effect).await {
-        tracing::warn!(thread = %effect.thread_id, %error, "provider conversation rollback failed");
-        fail(&state, &effect, ROLLBACK_FAILED_MESSAGE.to_owned()).await;
-        return;
-    }
+    let native_thread = match rewind_provider(&state, &effect).await {
+        Ok(native_thread) => native_thread,
+        Err(error) => {
+            tracing::warn!(thread = %effect.thread_id, %error, "provider conversation rollback failed");
+            fail(&state, &effect, ROLLBACK_FAILED_MESSAGE.to_owned()).await;
+            return;
+        }
+    };
     let mut unrestorable = Vec::new();
     if let Some(cwd) = &effect.cwd {
         match restore_files(&state, &effect, cwd).await {
@@ -46,6 +49,7 @@ pub(crate) async fn execute(state: Arc<AppState>, effect: CheckpointRestore) {
             thread_id: effect.thread_id.clone(),
             target: effect.target,
             at: crate::now(),
+            native_thread,
         })
         .await;
 }
@@ -76,14 +80,55 @@ fn turns_to_drop(thread: &crate::Thread, target: u64, native_thread: &str) -> u3
         .count() as u32
 }
 
+/// The native turn an OpenCode conversation is cut before (`openCodeBoundaryAfterProviderTurn`):
+/// the first run after the target, on the thread's current native session, whose turn has a
+/// native ref.
+fn opencode_boundary(thread: &crate::Thread, target: u64, native_thread: &str) -> Option<String> {
+    thread
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index as u64 + 1 > target)
+        .filter_map(|(_, run)| thread.provider.runs.get(&run.id))
+        .filter(|record| {
+            record
+                .native_thread_id
+                .as_deref()
+                .is_none_or(|id| id == native_thread)
+        })
+        .find_map(|record| {
+            record
+                .native_turn_ref
+                .as_ref()
+                .and_then(|reference| reference["nativeId"].as_str())
+                .map(str::to_owned)
+        })
+}
+
+/// Whether any run after the target ended: the rollback has turns to drop (`runsToRollback`).
+fn runs_to_roll_back(thread: &crate::Thread, target: u64) -> bool {
+    thread.runs.iter().enumerate().any(|(index, run)| {
+        index as u64 + 1 > target
+            && matches!(
+                run.status.as_str(),
+                "completed" | "interrupted" | "failed" | "cancelled"
+            )
+    })
+}
+
 /// Rewinds the provider's own conversation to the target (`session.rollbackThread`), tried
-/// [`ATTEMPTS`] times. Only Codex threads are rewound; nothing is sent when no turn goes.
-async fn rewind_provider(state: &Arc<AppState>, effect: &CheckpointRestore) -> Result<(), String> {
+/// [`ATTEMPTS`] times: Codex reverts its thread's dropped turns, and OpenCode 1.x forks its
+/// session before them. Nothing is sent when no turn goes. Returns the native thread the
+/// conversation goes on in, when the rewind moved it.
+async fn rewind_provider(
+    state: &Arc<AppState>,
+    effect: &CheckpointRestore,
+) -> Result<Option<String>, String> {
     let settings = state.settings.internal().map_err(|e| e.to_string())?;
-    let (spec, turns) = {
+    let (spec, rewind) = {
         let store = state.store.read().await;
         let Some(thread) = store.threads.get(&effect.thread_id) else {
-            return Ok(());
+            return Ok(None);
         };
         let Ok(Some((provider, env))) = crate::provider_state::thread_provider_turn(
             &settings,
@@ -93,13 +138,24 @@ async fn rewind_provider(state: &Arc<AppState>, effect: &CheckpointRestore) -> R
             &state.oauth,
             state.mcp_endpoint.get().map(String::as_str),
         ) else {
-            return Ok(());
+            return Ok(None);
         };
-        if provider.driver != crate::workspace::provider::CODEX {
-            return Ok(());
-        }
         let native = provider.resume.clone().unwrap_or_default();
-        let turns = turns_to_drop(thread, effect.target, &native);
+        let rewind = match provider.driver.as_str() {
+            crate::workspace::provider::CODEX => crate::workspace::ProviderRewind {
+                turns: turns_to_drop(thread, effect.target, &native),
+                ..Default::default()
+            },
+            crate::workspace::provider::OPENCODE if runs_to_roll_back(thread, effect.target) => {
+                crate::workspace::ProviderRewind {
+                    // The turns to drop: something to send.
+                    turns: 1,
+                    boundary: opencode_boundary(thread, effect.target, &native),
+                    thread_start: effect.target == 0,
+                }
+            }
+            _ => return Ok(None),
+        };
         let env_remove = if state.settings.policy.summary().is_some() {
             vec!["T3CODE_CODEX_LAUNCH_ARGS".into()]
         } else {
@@ -112,10 +168,10 @@ async fn rewind_provider(state: &Arc<AppState>, effect: &CheckpointRestore) -> R
             provider: Some(provider),
             ..Default::default()
         };
-        (spec, turns)
+        (spec, rewind)
     };
-    if turns == 0 {
-        return Ok(());
+    if rewind.turns == 0 {
+        return Ok(None);
     }
     let mut last = String::new();
     for attempt in 0..ATTEMPTS {
@@ -123,10 +179,10 @@ async fn rewind_provider(state: &Arc<AppState>, effect: &CheckpointRestore) -> R
             tokio::time::sleep(Duration::from_millis(100 << (attempt - 1))).await;
         }
         match CommandHost::workspace(&**state)
-            .rollback_provider_thread(spec.clone(), turns)
+            .rollback_provider_thread(spec.clone(), rewind.clone())
             .await
         {
-            Ok(()) => return Ok(()),
+            Ok(native_thread) => return Ok(native_thread),
             Err(error) => last = error,
         }
     }

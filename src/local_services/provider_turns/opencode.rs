@@ -268,6 +268,7 @@ fn sdk_method(method: &reqwest::Method, path: &str) -> &'static str {
         ("POST", ["session", _, "prompt_async"]) => "session.promptAsync",
         ("GET", ["session", _, "children"]) => "session.children",
         ("GET", ["session", _, "message"]) => "session.messages",
+        ("POST", ["session", _, "fork"]) => "session.fork",
         ("POST", ["session", _, "command"]) => "session.command",
         ("POST", ["session", _, "summarize"]) => "session.summarize",
         ("POST", ["permission", _, "reply"]) => "permission.reply",
@@ -971,6 +972,150 @@ pub(super) async fn run(
     } else {
         sessions.keep(thread, oc);
     }
+}
+
+/// `rollbackThread`: rewinds the thread's OpenCode 1.x session to the target. Its messages are
+/// read; when the rollback drops turns, the session is forked before the boundary (the first
+/// dropped turn's prompt, or the first prompt for the thread's start), the fork must hold
+/// exactly the messages before it, and it gets the thread's permission rules. The retained
+/// session is read back as the reference's snapshot does. Returns the fork, the native thread
+/// the conversation goes on in, when one was made.
+pub(super) async fn rollback(
+    spec: TurnSpec,
+    provider: ProviderTurn,
+    rewind: crate::workspace::ProviderRewind,
+    sessions: Arc<Sessions>,
+    log: super::ProviderEventLog,
+) -> Result<Option<String>, String> {
+    let _ = log;
+    let thread = provider.app_thread_id.clone();
+    let launch = launch_key(&spec, &provider);
+    // An OpenCode 2 conversation is not rewound yet: the rollback goes on without it.
+    if sessions
+        .v2
+        .open_session(&provider.instance_id, &spec, &provider)
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let mut oc = match sessions.take(&thread, &launch).await {
+        Some(oc) => oc,
+        None => {
+            let settings = provider.opencode.clone().unwrap_or_default();
+            let binary = program(&provider.binary_path, "opencode");
+            let connection = status::connect_turn_server(
+                &sessions.owners(),
+                &provider.instance_id,
+                &binary,
+                &settings.server_url,
+                &settings.server_password,
+                server_env(&spec),
+                &spec.cwd,
+            )
+            .await?;
+            let status::TurnConnection::V1(server) = connection else {
+                return Ok(None);
+            };
+            let (oc, resumed) = open(&spec, &provider, launch, server, None)
+                .await
+                .map_err(|failure| failure.message)?;
+            if !resumed {
+                oc.close().await;
+                return Err("The OpenCode session to roll back is gone.".into());
+            }
+            oc
+        }
+    };
+    let result = rewind_session(&mut oc, &provider, &rewind).await;
+    if let Ok(Some(fork)) = &result {
+        oc.session = fork.clone();
+        oc.permission = permission_rules(provider.runtime_mode());
+    }
+    sessions.keep(thread, oc);
+    result
+}
+
+async fn rewind_session(
+    oc: &mut OpenCode,
+    provider: &ProviderTurn,
+    rewind: &crate::workspace::ProviderRewind,
+) -> Result<Option<String>, String> {
+    let messages_of = |session: &str| format!("/session/{}/message", encode(session));
+    let messages = oc
+        .call(
+            reqwest::Method::GET,
+            &messages_of(&oc.session),
+            None,
+            REQUEST_TIMEOUT,
+        )
+        .await?;
+    let messages = messages.as_array().cloned().unwrap_or_default();
+    let boundary = if rewind.thread_start {
+        messages
+            .iter()
+            .find(|message| message["info"]["role"] == "user")
+            .and_then(|message| message["info"]["id"].as_str())
+            .map(str::to_owned)
+    } else {
+        rewind.boundary.clone()
+    };
+    let mut retained = oc.session.clone();
+    let mut fork = None;
+    if let Some(boundary) = boundary {
+        let Some(index) = messages
+            .iter()
+            .position(|message| message["info"]["id"].as_str() == Some(boundary.as_str()))
+        else {
+            return Err("The OpenCode rewind boundary is no longer available.".into());
+        };
+        let forked = oc
+            .call(
+                reqwest::Method::POST,
+                &format!("/session/{}/fork", encode(&oc.session)),
+                Some(&json!({"messageID": boundary})),
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        let Some(id) = forked["id"].as_str().map(str::to_owned) else {
+            return Err("OpenCode session.fork returned no session.".into());
+        };
+        let kept = oc
+            .call(
+                reqwest::Method::GET,
+                &messages_of(&id),
+                None,
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        if kept.as_array().map_or(0, Vec::len) != index {
+            return Err("OpenCode did not preserve the requested rewind boundary.".into());
+        }
+        oc.call(
+            reqwest::Method::PATCH,
+            &format!("/session/{}", encode(&id)),
+            Some(&json!({"permission": permission_rules(provider.runtime_mode())})),
+            REQUEST_TIMEOUT,
+        )
+        .await?;
+        retained = id.clone();
+        fork = Some(id);
+    }
+    // The retained session, as the reference's snapshot reads it.
+    oc.call(
+        reqwest::Method::GET,
+        &format!("/session/{}", encode(&retained)),
+        None,
+        REQUEST_TIMEOUT,
+    )
+    .await?;
+    oc.call(
+        reqwest::Method::GET,
+        &messages_of(&retained),
+        None,
+        REQUEST_TIMEOUT,
+    )
+    .await?;
+    Ok(fork)
 }
 
 /// A text or reasoning part as it streams.

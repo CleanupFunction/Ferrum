@@ -216,31 +216,42 @@ pub(crate) async fn list_models(spec: TurnSpec) -> anyhow::Result<Vec<serde_json
     codex::list_models(&spec, &provider).await
 }
 
-/// Rewinds the provider thread a turn of `spec` would resume by its last `num_turns` turns,
-/// as the reference's rollback does. Only Codex is rewound here.
+/// Rewinds the provider thread a turn of `spec` would resume, as the reference's rollback
+/// does: Codex reverts its thread's last turns; OpenCode 1.x forks its session at the boundary,
+/// and the fork is the native thread the conversation goes on in.
 pub(crate) async fn rollback(
     processes: &ProviderProcesses,
     spec: TurnSpec,
-    num_turns: u32,
-) -> Result<(), String> {
+    rewind: crate::workspace::ProviderRewind,
+) -> Result<Option<String>, String> {
     let provider = spec
         .provider
         .clone()
         .ok_or_else(|| "The rollback names no provider.".to_owned())?;
-    if provider.driver != CODEX {
-        return Err(format!(
-            "Rolling back a {} conversation is not supported yet.",
-            provider.driver
-        ));
+    match provider.driver.as_str() {
+        CODEX => codex::rollback(
+            &processes.codex,
+            &spec,
+            &provider,
+            rewind.turns,
+            &processes.events,
+        )
+        .await
+        .map(|()| None),
+        crate::workspace::provider::OPENCODE => {
+            opencode::rollback(
+                spec.clone(),
+                provider,
+                rewind,
+                processes.opencode.clone(),
+                processes.events.clone(),
+            )
+            .await
+        }
+        driver => Err(format!(
+            "Rolling back a {driver} conversation is not supported yet."
+        )),
     }
-    codex::rollback(
-        &processes.codex,
-        &spec,
-        &provider,
-        num_turns,
-        &processes.events,
-    )
-    .await
 }
 
 /// Where a turn's events go.
