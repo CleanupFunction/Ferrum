@@ -23,6 +23,9 @@ Refusals (nothing changes on disk in any of them):
 - wrong scope / unknown checkpoint: the command names another scope, or no checkpoint.
 - deleted thread: the thread is deleted before the rollback.
 - shared worktree: a second thread is launched into the first's worktree.
+- idle side chat: a side chat of the thread (which shares its worktree) that has not run:
+  the restore goes ahead, as nothing of the side chat's can be in the folder.
+- busy side chat: the side chat has a run under way (its turn is still starting): refused.
 - repository checkpoint: the target is a nested repository's checkpoint (a thread in a project
   folder holding a clone at `vendor/lib`, whose turn also wrote the clone's `README.md`).
 - locked index: Git's index lock is held in the worktree while the restore runs: every attempt
@@ -255,6 +258,33 @@ def shared_worktree(server, root):
     return flow(server, root, WORKTREE, None, before=second)
 
 
+def side_chat(ran):
+    def make(server, worktree):
+        forked = server.rpc("orchestration.dispatchCommand", {
+            "type": "thread.fork", "commandId": "fork-side-chat", "sourceThreadId": THREAD,
+            "targetThreadId": "thread:side", "sourcePoint": {"type": "latest_stable"},
+            "createdBy": "user", "creationSource": "web", "sideChat": True})
+        if ran:
+            server.rpc("orchestration.dispatchCommand", {
+                "type": "message.dispatch", "commandId": "side-message", "threadId": "thread:side",
+                "messageId": "message:side", "text": "Look around", "attachments": [],
+                "createdBy": "user", "creationSource": "web", "dispatchMode": {"type": "start_immediately"}})
+            # The run is recorded before the dispatch answers; it stays under way.
+            time.sleep(1)
+        side = server.rpc("orchestration.getThreadProjection", {"threadId": "thread:side"}).get("value", {})
+        return {"fork": forked.get("_tag"), "worktree shared": (side.get("thread") or {}).get("worktreePath") == str(worktree),
+                "runs": [r.get("status") for r in side.get("runs", [])]}
+    return make
+
+
+def idle_side_chat(server, root):
+    return flow(server, root, WORKTREE, None, before=side_chat(False))
+
+
+def busy_side_chat(server, root):
+    return flow(server, root, WORKTREE, None, before=side_chat(True))
+
+
 def repository_checkpoint(server, root):
     return flow(server, root, {"type": "root"}, None,
                 target_of=lambda checkpoint: ":name:repository" in checkpoint.get("scopeId", "")
@@ -289,6 +319,8 @@ FLOWS = (("restore latest", restore_latest),
          ("unknown checkpoint", unknown_checkpoint),
          ("deleted thread", deleted_thread),
          ("shared worktree", shared_worktree),
+         ("idle side chat", idle_side_chat),
+         ("busy side chat", busy_side_chat),
          ("repository checkpoint", repository_checkpoint),
          ("locked index", locked_index),
          ("rewind without files", rewind_without_files),
