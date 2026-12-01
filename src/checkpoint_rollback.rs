@@ -15,25 +15,44 @@ const ROLLBACK_FAILED_MESSAGE: &str = "The provider could not roll back this con
 const ATTEMPTS: u32 = 5;
 
 pub(crate) async fn execute(state: Arc<AppState>, effect: CheckpointRestore) {
+    if let Some(cwd) = &effect.cwd {
+        if !restore_files(&state, &effect, cwd).await {
+            return;
+        }
+    }
+    // The rewind's records (the reference's final write): the runs after the target and the
+    // checkpoints taken after it.
+    let _ = state
+        .commit(crate::Event::ConversationRolledBack {
+            thread_id: effect.thread_id.clone(),
+            target: effect.target,
+            at: crate::now(),
+        })
+        .await;
+}
+
+/// The thread's folder back to the checkpoint, tried [`ATTEMPTS`] times; false (with the
+/// failure recorded on the thread) when every attempt failed.
+async fn restore_files(state: &Arc<AppState>, effect: &CheckpointRestore, cwd: &str) -> bool {
     let mut last = String::new();
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(100 << (attempt - 1))).await;
         }
         let nested: Vec<String> = crate::turn::checkpoint_repositories(
-            &state,
-            CommandHost::workspace(&*state),
+            state,
+            CommandHost::workspace(&**state),
             &effect.thread_id,
         )
         .await
         .into_iter()
         .map(|repository| repository.cwd)
         .collect();
-        match CommandHost::workspace(&*state)
-            .restore_git_tree(&effect.cwd, &effect.tree, &nested)
+        match CommandHost::workspace(&**state)
+            .restore_git_tree(cwd, &effect.tree, &nested)
             .await
         {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(error) => last = error,
         }
     }
@@ -44,7 +63,7 @@ pub(crate) async fn execute(state: Arc<AppState>, effect: CheckpointRestore) {
         ROLLBACK_FAILED_MESSAGE.to_owned()
     };
     let _ = crate::orchestration::dispatch_orchestration_command(
-        state,
+        state.clone(),
         json!({
             "type": "checkpoint.rollback.fail",
             "commandId": format!("{}:rollback-failed", effect.request_id),
@@ -54,4 +73,5 @@ pub(crate) async fn execute(state: Arc<AppState>, effect: CheckpointRestore) {
         }),
     )
     .await;
+    false
 }

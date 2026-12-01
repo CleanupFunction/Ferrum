@@ -53,8 +53,8 @@ pub(crate) trait CommandHost:
     /// Run a `thread-title.generate` effect in the background. Hosts that
     /// run no provider CLIs ignore it.
     fn generate_title(self: Arc<Self>, _effect: crate::title_generation::TitleEffect) {}
-    /// A rollback's file restore, after its dispatch (the reference's
-    /// `provider-thread.rollback` effect). A host that cannot restore files leaves them.
+    /// A rollback after its dispatch (the reference's `provider-thread.rollback` effect): the
+    /// files restored, then the conversation rewound. A host without it leaves both.
     fn restore_checkpoint_files(self: Arc<Self>, _effect: CheckpointRestore) {}
     /// Refresh a newly linked pull request after its link command commits.
     /// Hosts without a provider service leave the link unsynchronized.
@@ -84,14 +84,17 @@ pub(crate) async fn dispatch_orchestration_command<H: CommandHost>(
     dispatch_command(state, command, None).await
 }
 
-/// A rollback's file restore: `thread_id`'s folder `cwd` back to the checkpoint `tree`, for
-/// the rollback `request_id`.
+/// A rollback after its dispatch, for the rollback `request_id`: `thread_id`'s folder `cwd`
+/// back to the checkpoint `tree` when files are restored, then the runs after `target` undone.
 #[derive(Clone, Debug)]
 pub(crate) struct CheckpointRestore {
     pub(crate) thread_id: String,
     pub(crate) request_id: String,
-    pub(crate) cwd: String,
+    /// The folder to restore; `None` rewinds the conversation only (`restoreFiles: false`).
+    pub(crate) cwd: Option<String>,
     pub(crate) tree: String,
+    /// The run whose checkpoint the thread goes back to (0: the thread's start).
+    pub(crate) target: u64,
 }
 
 /// `SHARED_WORKSPACE_RESTORE_MESSAGE`.
@@ -977,6 +980,7 @@ async fn start_run<H: CommandHost>(
                             cwd: baseline_cwd,
                             captured_at: now(),
                             ready: true,
+                            stale: false,
                         },
                     })
                     .await;
@@ -3445,16 +3449,13 @@ async fn apply_command<H: CommandHost>(
                     Some(receipt.clone()),
                 )
                 .await?;
-            if restore_files {
-                if let Some(cwd) = worktree {
-                    state.clone().restore_checkpoint_files(CheckpointRestore {
-                        thread_id: thread_id.to_owned(),
-                        request_id: receipt.command_id.clone(),
-                        cwd,
-                        tree: target.tree.clone(),
-                    });
-                }
-            }
+            state.clone().restore_checkpoint_files(CheckpointRestore {
+                thread_id: thread_id.to_owned(),
+                request_id: receipt.command_id.clone(),
+                cwd: worktree.filter(|_| restore_files),
+                tree: target.tree.clone(),
+                target: target.turn_count,
+            });
             return Ok(second.id);
         }
         "thread.created.record" => {

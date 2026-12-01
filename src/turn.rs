@@ -414,6 +414,7 @@ async fn thread_start_baseline<H: TurnHost>(host: &H, thread_id: &str, cwd: &str
                     cwd: cwd.to_owned(),
                     captured_at: crate::now(),
                     ready: true,
+                    stale: false,
                 },
             })
             .await;
@@ -506,6 +507,7 @@ async fn capture_repositories<H: TurnHost>(
                     tree: tree.to_owned(),
                     files,
                     captured_at: crate::now(),
+                    stale: false,
                 },
             }
         };
@@ -560,6 +562,7 @@ async fn capture_found_repositories<H: TurnHost>(
                     tree: tree.to_owned(),
                     files: Vec::new(),
                     captured_at: crate::now(),
+                    stale: false,
                 },
             }
         };
@@ -1618,6 +1621,7 @@ async fn record<H: TurnHost>(
                             cwd,
                             captured_at: crate::now(),
                             ready: true,
+                            stale: false,
                         },
                     })
                     .await;

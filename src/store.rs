@@ -245,6 +245,9 @@ pub struct CheckpointRecord {
     pub captured_at: u64,
     #[serde(default)]
     pub ready: bool,
+    /// A later rollback undid the turn it was taken after (`status: "stale"`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 /// A checkpoint of one of the repositories a thread works in besides its own folder (the
 /// reference's `manual` checkpoint scope with a `repositoryPath`), recorded only for runs that
@@ -272,6 +275,9 @@ pub struct RepositoryCheckpoint {
     pub files: Vec<serde_json::Value>,
     #[serde(deserialize_with = "millis")]
     pub captured_at: u64,
+    /// A later rollback undid the turn it was taken after.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -437,6 +443,13 @@ pub enum Event {
         thread_id: String,
         checkpoint: CheckpointRecord,
     },
+    /// A rollback to the checkpoint after run `target` undid the runs after it: each that
+    /// ended is `rolled_back` (ended at `at`), and the checkpoints taken after it are stale.
+    ConversationRolledBack {
+        thread_id: String,
+        target: u64,
+        at: u64,
+    },
     /// A nested repository's checkpoint (see [`RepositoryCheckpoint`]).
     RepositoryCheckpointCaptured {
         thread_id: String,
@@ -530,6 +543,7 @@ impl Event {
             | Event::RunRestarted { thread_id, .. }
             | Event::CheckpointCaptured { thread_id, .. }
             | Event::RepositoryCheckpointCaptured { thread_id, .. }
+            | Event::ConversationRolledBack { thread_id, .. }
             | Event::ThreadPatched { thread_id, .. }
             | Event::LinkRequestRecorded { thread_id, .. }
             | Event::ContextHandoffUpdated { thread_id, .. }
@@ -657,6 +671,7 @@ impl Store {
                 | Event::RunRestarted { .. }
                 | Event::CheckpointCaptured { .. }
                 | Event::RepositoryCheckpointCaptured { .. }
+                | Event::ConversationRolledBack { .. }
                 | Event::LinkRequestRecorded { .. }
                 | Event::ContextHandoffUpdated { .. }
         ) {
@@ -964,6 +979,35 @@ impl Store {
                             && candidate.ordinal == checkpoint.ordinal
                     }) {
                         thread.repository_checkpoints.push(checkpoint.clone());
+                    }
+                }
+            }
+            Event::ConversationRolledBack {
+                thread_id,
+                target,
+                at,
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    for (index, run) in thread.runs.iter_mut().enumerate() {
+                        if index as u64 + 1 > *target
+                            && matches!(
+                                run.status.as_str(),
+                                "completed" | "interrupted" | "failed" | "cancelled"
+                            )
+                        {
+                            run.status = "rolled_back".into();
+                            run.finished_at = Some(*at);
+                        }
+                    }
+                    for checkpoint in &mut thread.checkpoints {
+                        if checkpoint.turn_count > *target && checkpoint.ready {
+                            checkpoint.stale = true;
+                        }
+                    }
+                    for checkpoint in &mut thread.repository_checkpoints {
+                        if checkpoint.ordinal > *target {
+                            checkpoint.stale = true;
+                        }
                     }
                 }
             }

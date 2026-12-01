@@ -284,6 +284,25 @@ impl Thread {
 }
 
 impl Thread {
+    /// A provider thread's `lastRunOrdinal`: the last run on it, before any a rollback undid
+    /// (the rollback's target; none when it went back to the thread's start).
+    fn unrolled_ordinal(&self, last: usize) -> Value {
+        let mut ordinal = last;
+        while ordinal > 0
+            && self
+                .runs
+                .get(ordinal - 1)
+                .is_some_and(|run| run.status == "rolled_back")
+        {
+            ordinal -= 1;
+        }
+        if ordinal == 0 && ordinal != last {
+            Value::Null
+        } else {
+            json!(ordinal)
+        }
+    }
+
     fn instance_id(&self) -> String {
         let row = self.stored_row();
         row["modelSelection"]["instanceId"]
@@ -842,7 +861,7 @@ impl Thread {
                     }),
                 "status": self.held_open_status(&driver, status),
                 "firstRunOrdinal": first_ordinal,
-                "lastRunOrdinal": last_ordinal,
+                "lastRunOrdinal": self.unrolled_ordinal(last_ordinal),
                 "handoffIds": handoff_ids,
                 "forkedFrom": null,
                 "pendingBackgroundTasks": self.pending_background_tasks(&driver),
@@ -2917,6 +2936,7 @@ mod tests {
             cwd: "/w".into(),
             captured_at: 5,
             ready: true,
+            stale: false,
         });
         assert_eq!(thread_record(&live)["status"], "active");
         // With nothing left running it stays idle.
@@ -3134,6 +3154,7 @@ mod tests {
             cwd: "/w".into(),
             captured_at: 4,
             ready: true,
+            stale: false,
         });
         live.runs[0].status = "completed".into();
         live.runs[0].finished_at = Some(5);
