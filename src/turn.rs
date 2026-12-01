@@ -400,25 +400,24 @@ async fn thread_start_baseline<H: TurnHost>(host: &H, thread_id: &str, cwd: &str
         .into_iter()
         .map(|repository| repository.cwd)
         .collect();
-    if let Some(tree) = host
+    // A folder that is no Git repository records a missing checkpoint.
+    let tree = host
         .workspace()
         .capture_git_tree_excluding(cwd, &nested)
-        .await
-    {
-        let _ = host
-            .commit(Event::CheckpointCaptured {
-                thread_id: thread_id.to_owned(),
-                checkpoint: crate::CheckpointRecord {
-                    turn_count: 0,
-                    tree,
-                    cwd: cwd.to_owned(),
-                    captured_at: crate::now(),
-                    ready: true,
-                    stale: false,
-                },
-            })
-            .await;
-    }
+        .await;
+    let _ = host
+        .commit(Event::CheckpointCaptured {
+            thread_id: thread_id.to_owned(),
+            checkpoint: crate::CheckpointRecord {
+                turn_count: 0,
+                ready: tree.is_some(),
+                tree: tree.unwrap_or_default(),
+                cwd: cwd.to_owned(),
+                captured_at: crate::now(),
+                stale: false,
+            },
+        })
+        .await;
 }
 
 /// Each repository the thread checkpoints, captured as the run starts
@@ -1607,25 +1606,25 @@ async fn record<H: TurnHost>(
                     .into_iter()
                     .map(|repository| repository.cwd)
                     .collect();
-            if let Some(tree) = host
+            // A folder that is no Git repository records a missing checkpoint: its turn still
+            // exists, for the repositories inside it.
+            let tree = host
                 .workspace()
                 .capture_git_tree_excluding(&cwd, &nested)
-                .await
-            {
-                let _ = host
-                    .commit(Event::CheckpointCaptured {
-                        thread_id: thread_id.clone(),
-                        checkpoint: CheckpointRecord {
-                            turn_count,
-                            tree,
-                            cwd,
-                            captured_at: crate::now(),
-                            ready: true,
-                            stale: false,
-                        },
-                    })
-                    .await;
-            }
+                .await;
+            let _ = host
+                .commit(Event::CheckpointCaptured {
+                    thread_id: thread_id.clone(),
+                    checkpoint: CheckpointRecord {
+                        turn_count,
+                        ready: tree.is_some(),
+                        tree: tree.unwrap_or_default(),
+                        cwd,
+                        captured_at: crate::now(),
+                        stale: false,
+                    },
+                })
+                .await;
         }
         if host.stopping() {
             return Ok(());

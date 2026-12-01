@@ -2822,7 +2822,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     .iter()
                     .filter(|checkpoint| checkpoint.ready)
                     .collect::<Vec<_>>();
-                let max_turn = ready
+                // A thread folder that is no Git repository records missing checkpoints; its
+                // turns still exist, for the repositories inside it and as an empty patch.
+                let max_turn = thread
+                    .checkpoints
                     .iter()
                     .map(|checkpoint| checkpoint.turn_count)
                     .max()
@@ -2831,6 +2834,23 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     return Reply::Failure(json!({"_tag":"Fail","error":{
                         "_tag":"CheckpointTurnRangeUnavailableError","threadId":params["threadId"],"requestedTurnCount":to,"availableTurnCount":max_turn
                     }}));
+                }
+                if let Some(missing) = thread
+                    .checkpoints
+                    .iter()
+                    .find(|checkpoint| checkpoint.turn_count == to && !checkpoint.ready)
+                {
+                    return Reply::Success(
+                        empty_turn_diff(
+                            &thread,
+                            from,
+                            to,
+                            &params["threadId"],
+                            &missing.cwd,
+                            params["ignoreWhitespace"].as_bool().unwrap_or(true),
+                        )
+                        .await,
+                    );
                 }
                 let Some(from_checkpoint) = ready
                     .iter()
@@ -2887,7 +2907,8 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     .iter()
                     .filter(|checkpoint| checkpoint.ready)
                     .collect::<Vec<_>>();
-                let max_turn = ready
+                let max_turn = thread
+                    .checkpoints
                     .iter()
                     .map(|checkpoint| checkpoint.turn_count)
                     .max()
@@ -2896,6 +2917,23 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                     return Reply::Failure(json!({"_tag":"Fail","error":{
                         "_tag":"CheckpointTurnRangeUnavailableError","threadId":params["threadId"],"requestedTurnCount":to,"availableTurnCount":max_turn
                     }}));
+                }
+                if let Some(missing) = thread
+                    .checkpoints
+                    .iter()
+                    .find(|checkpoint| checkpoint.turn_count == to && !checkpoint.ready)
+                {
+                    return Reply::Success(
+                        empty_turn_diff(
+                            &thread,
+                            0,
+                            to,
+                            &params["threadId"],
+                            &missing.cwd,
+                            params["ignoreWhitespace"].as_bool().unwrap_or(true),
+                        )
+                        .await,
+                    );
                 }
                 let Some(from_checkpoint) =
                     ready.iter().find(|checkpoint| checkpoint.turn_count == 0)
@@ -3201,6 +3239,23 @@ async fn repository_diffs(
         }));
     }
     Some(out)
+}
+
+/// A turn whose root checkpoint is missing (the thread's folder is no Git repository): an empty
+/// patch, with the repositories inside the folder (`withRepositories("")`).
+async fn empty_turn_diff(
+    thread: &crate::Thread,
+    from: u64,
+    to: u64,
+    thread_id: &Value,
+    root: &str,
+    ignore_whitespace: bool,
+) -> Value {
+    let mut reply = json!({"fromTurnCount":from,"toTurnCount":to,"threadId":thread_id,"diff":""});
+    if let Some(repositories) = repository_diffs(thread, from, to, root, ignore_whitespace).await {
+        reply["repositories"] = json!(repositories);
+    }
+    reply
 }
 
 /// `path.relative(from, to)` with `/` separators.

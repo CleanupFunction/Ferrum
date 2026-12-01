@@ -15,6 +15,11 @@ Flows:
 - submodule: the project holds a submodule at `modules/sub` (added with `git submodule add`
   from a repository outside it), and the turn edits the submodule's `README.md`. The
   submodule gets a scope; the root keeps its gitlink.
+- task folder of a plain folder: the project folder is no repository and holds repositories `a`
+  and `b`; the thread is launched in a task folder with `a`, and its turn edits `a`. The root's
+  checkpoints are missing (turn 0 and the run's), and the turn diffs are an empty patch with
+  `a`'s changes.
+- plain project folder: the same folder, the thread in it (no task folder).
 - checked out in a task folder: a project repository holds repositories `a` and `b`; the
   thread is launched in a task folder with `a` only. Its turn clones `b` where the task folder
   would have put it, inside the thread's folder (`checkedOutSince`), and edits `README.md` in
@@ -219,6 +224,27 @@ def checked_out_in_task_folder(server, root, tmp):
                                           "repositories": [{"path": str(folder / "a")}]})
 
 
+def plain_folder_with_repositories(root):
+    """A project folder that is not a repository, holding repositories `a` and `b`: its task
+    folder is a tree of links with `a`'s worktree inside."""
+    folder = root / "projects" / "workspace"
+    folder.mkdir(parents=True)
+    (folder / "notes.md").write_text("notes\n")
+    for name in ("a", "b"):
+        repository(folder / name)
+    return folder
+
+
+def task_folder_of_plain_folder(server, root, tmp):
+    folder = plain_folder_with_repositories(root)
+    return observe(server, root, folder, {"type": "worktree", "baseRef": "HEAD", "branch": "feature",
+                                          "repositories": [{"path": str(folder / "a")}]})
+
+
+def plain_project_folder(server, root, tmp):
+    return observe(server, root, plain_folder_with_repositories(root))
+
+
 def in_project(files):
     """A turn that writes `files` (relative to the project folder `projects/app`)."""
     return lambda project: [{"writeFiles": {str(project / "app" / name): text for name, text in files.items()}}]
@@ -230,6 +256,11 @@ FLOWS = (("clone in the project", clone_in_project,
          ("submodule", submodule, in_project({"modules/sub/README.md": "# submodule\n"})),
          # The thread's task folder has `a` only; the turn checks `b` out where the task folder
          # would have put it, inside the thread's folder, and edits both.
+         # The thread's own folder is no repository: its root checkpoints are missing.
+         ("task folder of a plain folder", task_folder_of_plain_folder,
+          lambda project: [{"writeFiles": {"a/README.md": "# a\n"}}]),
+         ("plain project folder", plain_project_folder,
+          lambda project: [{"writeFiles": {str(project / "workspace" / "a" / "README.md"): "# a\n"}}]),
          ("checked out in a task folder", checked_out_in_task_folder,
           lambda project: [{"git": ["clone", "-q", str(project / "workspace" / "b"), "b"]},
                            {"writeFiles": {"a/README.md": "# a\n", "b/README.md": "# b\n"}}]))
