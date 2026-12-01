@@ -150,6 +150,24 @@ def opencode_rewind_requests(log):
     return out
 
 
+def opencode2_rewind_requests(log):
+    """The requests the server sent the fake OpenCode 2 to rewind its session, in order: its
+    messages (with the query that pages them), the revert's stage and commit, and whether the
+    session still works."""
+    out = []
+    path = Path(str(log) + ".http")
+    for line in (path.read_text().splitlines() if path.exists() else []):
+        if not line.startswith("{"):
+            continue
+        request = json.loads(line)
+        if (request["method"] == "GET" and (request["path"].endswith("/message")
+                                            or request["path"] == "/api/session/active")) \
+                or (request["method"] == "POST" and "/revert/" in request["path"]):
+            out.append({"method": request["method"], "path": request["path"],
+                        "query": request.get("query"), "body": request.get("body")})
+    return out
+
+
 def provider_thread(current):
     """The active provider thread's native session and conversation head: the head by the run whose
     provider turn it names (its native ref), as "turn N"."""
@@ -174,10 +192,10 @@ def flow(server, root, restore_files, log=None, provider="codex"):
         "type": "project.create", "commandId": "create-project", "projectId": PROJECT,
         "title": "Rewind", "workspaceRoot": str(folder)}),
         {"Cookie": server.cookie, "Content-Type": "application/json"})
-    if provider == "opencode":
+    if provider.startswith("opencode"):
         server.rpc("server.updateSettings", {"patch": {"providerInstances": {
             "opencode": {"driver": "opencode", "enabled": True}}}})
-    model = {"instanceId": "opencode", "model": "anthropic/claude-opus-5-5"} if provider == "opencode" \
+    model = {"instanceId": "opencode", "model": "anthropic/claude-opus-5-5"} if provider.startswith("opencode") \
         else {"instanceId": "codex", "model": "fixture"}
     launched = server.rpc("orchestration.launchThread", {
         "commandId": "launch", "threadId": THREAD, "projectId": PROJECT, "title": "Rewind",
@@ -207,6 +225,9 @@ def flow(server, root, restore_files, log=None, provider="codex"):
     if provider == "opencode":
         record["provider rewind requests"] = opencode_rewind_requests(log)
         record["provider thread after the rollback"] = provider_thread(final)
+    elif provider == "opencode2":
+        record["provider rewind requests"] = opencode2_rewind_requests(log)
+        record["provider thread after the rollback"] = provider_thread(final)
     else:
         record["provider rewind requests"] = rewind_requests(log)
     return record
@@ -224,16 +245,22 @@ def rewind_opencode(server, root, log):
     return flow(server, root, None, log, provider="opencode")
 
 
+def rewind_opencode2(server, root, log):
+    return flow(server, root, None, log, provider="opencode2")
+
+
 FLOWS = (("rewind to turn 1", rewind, "codex"),
          ("rewind to turn 1 without files", rewind_without_files, "codex"),
          # OpenCode 1.x forks its session before the second turn's prompt and the thread goes on
          # in the fork.
-         ("opencode rewind to turn 1", rewind_opencode, "opencode"))
+         ("opencode rewind to turn 1", rewind_opencode, "opencode"),
+         # OpenCode 2 reverts its session in place before the second turn's prompt.
+         ("opencode2 rewind to turn 1", rewind_opencode2, "opencode2"))
 
 
 def scenario(tmp, name, provider="codex"):
-    if provider == "opencode":
-        steps = json.loads((FIXTURES / "opencode_two_turns.json").read_text())
+    if provider.startswith("opencode"):
+        steps = json.loads((FIXTURES / f"{provider}_two_turns.json").read_text())
         steps["serve"]["conversations"] = True
         path = tmp / f"{name}.json"
         path.write_text(json.dumps(steps))
@@ -258,7 +285,7 @@ def mask(value, tmp):
 
 def start(stack, side, name, command, tmp, provider="codex"):
     fake_bin = tmp / f"{side}-{name}-bin"
-    write_fake_clis(fake_bin, {provider})
+    write_fake_clis(fake_bin, {"opencode" if provider.startswith("opencode") else provider})
     log = tmp / f"{side}-{name}-provider.log"
     env = {**GIT_ISOLATION, "FAKE_PROVIDER_CLI": str(FIXTURES / "fake_cli.py"), "FAKE_PROVIDER_LOG": str(log),
            "FAKE_PROVIDER_SCENARIO": str(scenario(tmp, f"{side}-{name}", provider)),

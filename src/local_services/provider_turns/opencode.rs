@@ -991,13 +991,13 @@ pub(super) async fn rollback(
     let _ = log;
     let thread = provider.app_thread_id.clone();
     let launch = launch_key(&spec, &provider);
-    // An OpenCode 2 conversation is not rewound yet: the rollback goes on without it.
-    if sessions
+    let native = provider.resume.clone().unwrap_or_default();
+    // An OpenCode 2 session reverts in place, on the instance's server.
+    if let Some(shared) = sessions
         .v2
         .open_session(&provider.instance_id, &spec, &provider)
-        .is_some()
     {
-        return Ok(crate::workspace::ProviderRewound::default());
+        return opencode2::rollback(&shared, &native, &rewind).await;
     }
     let mut oc = match sessions.take(&thread, &launch).await {
         Some(oc) => oc,
@@ -1014,8 +1014,15 @@ pub(super) async fn rollback(
                 &spec.cwd,
             )
             .await?;
-            let status::TurnConnection::V1(server) = connection else {
-                return Ok(crate::workspace::ProviderRewound::default());
+            let server = match connection {
+                status::TurnConnection::V1(server) => server,
+                status::TurnConnection::V2(server) => {
+                    let shared = opencode2::Shared::open(&spec, &provider, server)
+                        .await
+                        .map_err(|failure| failure.message)?;
+                    let shared = sessions.v2.keep(&provider.instance_id, shared);
+                    return opencode2::rollback(&shared, &native, &rewind).await;
+                }
             };
             let (oc, resumed) = open(&spec, &provider, launch, server, None)
                 .await
