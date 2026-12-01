@@ -19,6 +19,15 @@ Flows:
 - project folder thread: a thread in the project folder itself (no worktree): file restore is
   refused, since the folder may hold others' changes; nothing changes.
 
+Refusals (nothing changes on disk in any of them):
+- wrong scope / unknown checkpoint: the command names another scope, or no checkpoint.
+- deleted thread: the thread is deleted before the rollback.
+- shared worktree: a second thread is launched into the first's worktree.
+- repository checkpoint: the target is a nested repository's checkpoint (a thread in a project
+  folder holding a clone at `vendor/lib`, whose turn also wrote the clone's `README.md`).
+- locked index: Git's index lock is held in the worktree while the restore runs: every attempt
+  fails, and the thread records the index-lock message.
+
 Compared: the dispatch reply, every file in the folder with its content (not `.git`),
 `git status`, HEAD and the branch, and the thread's rollback fields, runs and checkpoint
 statuses (from the turn's checkpoint on). All data is fake: temporary homes, local repositories and a fake CLI.
@@ -33,6 +42,7 @@ import secrets
 import subprocess
 from tempfile import TemporaryDirectory
 import time
+from urllib.parse import quote
 
 from client_thread_parity import FIXTURES, GIT_ISOLATION, write_fake_clis
 from link_request_parity import TIME, UUID, Server
@@ -41,6 +51,8 @@ from parity_harness import PROVIDER_CLIS, RELAY_TOOLS, encode, http, isolated_gi
 PROJECT = "project:rollback"
 THREAD = "thread:rollback"
 TURN_FILES = {"README.md": "written by the turn\n", "new.txt": "new from the turn\n"}
+# The repository checkpoint flow's turn also changes the clone.
+CLONE_FILES = {**TURN_FILES, "vendor/lib/README.md": "clone from the turn\n"}
 
 
 def git(*args):
@@ -82,7 +94,7 @@ def files(folder):
     out = {}
     for path in sorted(Path(folder).rglob("*")):
         relative = path.relative_to(folder)
-        if relative.parts[0] == ".git" or not path.is_file():
+        if ".git" in relative.parts or not path.is_file():
             continue
         out[str(relative)] = path.read_text()
     return out
@@ -91,7 +103,7 @@ def files(folder):
 def hand_edits(folder):
     (folder / "README.md").write_text("edited by hand\n")
     git("-C", str(folder), "add", "README.md")
-    (folder / "tracked.txt").unlink()
+    (folder / "tracked.txt").unlink(missing_ok=True)
     if (folder / "new.txt").exists():
         (folder / "new.txt").unlink()
     (folder / "extra").mkdir(exist_ok=True)
@@ -115,9 +127,16 @@ def state(server, folder):
     }
 
 
-def flow(server, root, strategy, restore_files):
+def flow(server, root, strategy, restore_files, before=None, change=None, target_of=None):
     folder = root / "projects" / "app"
     project_repository(folder)
+    if target_of is not None:
+        clone = folder / "vendor" / "lib"
+        clone.mkdir(parents=True)
+        git("init", "-qb", "main", str(clone))
+        (clone / "README.md").write_text("clone\n")
+        git("-C", str(clone), "add", ".")
+        git("-C", str(clone), "-c", "user.email=test@example.test", "-c", "user.name=Parity", "commit", "-qm", "Clone")
     http(server.url, "POST", "/api/projects/mutate", encode({
         "type": "project.create", "commandId": "create-project", "projectId": PROJECT,
         "title": "Rollback", "workspaceRoot": str(folder)}),
@@ -133,11 +152,16 @@ def flow(server, root, strategy, restore_files):
     head = git("-C", str(worktree), "rev-parse", "HEAD")
     record["after the turn"] = files(worktree)
     hand_edits(worktree)
-    target = next((c for c in current.get("checkpoints", []) if c.get("appRunOrdinal") == 1), {})
+    pick = target_of or (lambda checkpoint: checkpoint.get("appRunOrdinal") == 1)
+    target = next((c for c in current.get("checkpoints", []) if pick(c)), {})
     command = {"type": "checkpoint.rollback", "commandId": "rollback-1", "threadId": THREAD,
                "scopeId": target.get("scopeId"), "checkpointId": target.get("id")}
     if restore_files is not None:
         command["restoreFiles"] = restore_files
+    if change is not None:
+        change(command)
+    if before is not None:
+        record["before"] = before(server, worktree)
     reply = server.rpc("orchestration.dispatchCommand", command)
     record["dispatch"] = {"_tag": reply.get("_tag"), "cause": reply.get("cause") if reply.get("_tag") != "Success" else None}
     edited = files(worktree)
@@ -163,7 +187,68 @@ def project_folder_thread(server, root):
     return flow(server, root, {"type": "root"}, None)
 
 
+WORKTREE = {"type": "worktree", "baseRef": "main", "branch": "feature"}
+
+
+def wrong_scope(server, root):
+    return flow(server, root, WORKTREE, None,
+                change=lambda command: command.update(scopeId="checkpoint-scope:thread:thread%3Aother:name:root"))
+
+
+def unknown_checkpoint(server, root):
+    return flow(server, root, WORKTREE, None,
+                change=lambda command: command.update(checkpointId=command["checkpointId"][:-1] + "9"))
+
+
+def deleted_thread(server, root):
+    def delete(server, worktree):
+        return server.rpc("orchestration.dispatchCommand",
+                          {"type": "thread.delete", "commandId": "delete-thread", "threadId": THREAD}).get("_tag")
+    return flow(server, root, WORKTREE, None, before=delete)
+
+
+def shared_worktree(server, root):
+    def second(server, worktree):
+        launched = server.rpc("orchestration.launchThread", {
+            "commandId": "launch-second", "threadId": "thread:second", "projectId": PROJECT, "title": "Second",
+            "modelSelection": {"instanceId": "codex", "model": "fixture"}, "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "workspaceStrategy": {"type": "existing_worktree", "worktreePath": str(worktree)},
+            "initialMessage": {"text": "Share it", "attachments": []}})
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            other = server.rpc("orchestration.getThreadProjection", {"threadId": "thread:second"}).get("value", {})
+            if settled(other):
+                break
+            time.sleep(0.25)
+        # Its turn wrote the same files; the hand edits stand again.
+        hand_edits(worktree)
+        return launched.get("_tag")
+    return flow(server, root, WORKTREE, None, before=second)
+
+
+def repository_checkpoint(server, root):
+    return flow(server, root, {"type": "root"}, None,
+                target_of=lambda checkpoint: ":name:repository" in checkpoint.get("scopeId", "")
+                and checkpoint.get("runId") is not None)
+
+
+def locked_index(server, root):
+    def lock(server, worktree):
+        path = git("-C", str(worktree), "rev-parse", "--path-format=absolute", "--git-path", "index.lock")
+        Path(path).write_text("")
+        return "locked"
+    record = flow(server, root, WORKTREE, None, before=lock)
+    return record
+
+
 FLOWS = (("restore latest", restore_latest),
+         ("wrong scope", wrong_scope),
+         ("unknown checkpoint", unknown_checkpoint),
+         ("deleted thread", deleted_thread),
+         ("shared worktree", shared_worktree),
+         ("repository checkpoint", repository_checkpoint),
+         ("locked index", locked_index),
          ("rewind without files", rewind_without_files),
          ("project folder thread", project_folder_thread))
 
@@ -171,7 +256,7 @@ FLOWS = (("restore latest", restore_latest),
 def scenario(tmp, name):
     steps = json.loads((FIXTURES / "codex_turn.json").read_text())
     at = next(i for i, step in enumerate(steps["steps"]) if step.get("expect") == "turn/start")
-    steps["steps"].insert(at + 1, {"writeFiles": TURN_FILES})
+    steps["steps"].insert(at + 1, {"writeFiles": CLONE_FILES if "repository-checkpoint" in name else TURN_FILES})
     path = tmp / f"{name}.json"
     path.write_text(json.dumps(steps))
     return path
@@ -180,7 +265,10 @@ def scenario(tmp, name):
 def mask(value, tmp):
     text = json.dumps(value, sort_keys=True)
     for side in ("original", "rust"):
-        text = text.replace(f"{tmp}/{side}", "<home>")
+        home = f"{tmp}/{side}"
+        once = quote(home, safe="-_.!~*'()")
+        # Checkpoint ids carry the path encoded once or twice.
+        text = text.replace(quote(once, safe="-_.!~*'()"), "<home>").replace(once, "<home>").replace(home, "<home>")
     return json.loads(TIME.sub("<time>", UUID.sub("<uuid>", text)))
 
 
