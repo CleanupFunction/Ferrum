@@ -105,8 +105,9 @@ pub(crate) const SHARED_WORKSPACE_RESTORE_MESSAGE: &str = "File restore requires
 /// checkpoint was taken elsewhere (`checkpoint_cwd`). Otherwise the restored folders (the
 /// worktree and the thread's nested repositories) must neither hold nor lie inside a folder of
 /// any other thread that is not deleted: its worktree, or its project folder when it has none,
-/// and its checkpoint folders. The reference's exemptions for idle side chats and finished
-/// subagent children on the same worktree are not made here: such a thread refuses.
+/// and its checkpoint folders. An idle side chat on the same worktree that ran no command,
+/// file change or dynamic tool does not count. The reference's exemption for finished
+/// subagent children is not made yet: such a child refuses.
 fn restore_isolated(
     store: &crate::Store,
     thread_id: &str,
@@ -138,6 +139,28 @@ fn restore_isolated(
     };
     for (id, other) in &store.threads {
         if id == thread_id || !other.row["deletedAt"].is_null() {
+            continue;
+        }
+        // An idle side chat that only answered questions never touched the shared worktree.
+        if other.row["lineage"]["sideChat"] == true
+            && !other.runs.iter().any(|run| {
+                matches!(
+                    run.status.as_str(),
+                    "preparing" | "starting" | "running" | "waiting" | "queued"
+                )
+            })
+            && other.row["worktreePath"].as_str() == Some(worktree)
+            && !other.full_projection()["turnItems"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|item| {
+                    matches!(
+                        item["type"].as_str(),
+                        Some("command_execution" | "file_change" | "dynamic_tool")
+                    )
+                })
+        {
             continue;
         }
         let mut paths: Vec<String> = Vec::new();
