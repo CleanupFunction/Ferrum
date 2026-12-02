@@ -44,6 +44,30 @@ pub type Reply = Result<Value, Value>;
 #[cfg(feature = "native")]
 pub type WorkspaceFuture<'a, T> = futures_util::future::BoxFuture<'a, T>;
 
+/// What a provider rollback undoes (`rollbackThread`'s target).
+#[derive(Clone, Debug, Default)]
+pub struct ProviderRewind {
+    /// How many of the native thread's last turns go (Codex).
+    pub turns: u32,
+    /// The native turn the conversation is cut before: the first turn after the target
+    /// (OpenCode's `openCodeBoundaryAfterProviderTurn`).
+    pub boundary: Option<String>,
+    /// The target is the thread's start: everything goes.
+    pub thread_start: bool,
+    /// The target turn's native ref, which the conversation's head becomes (OpenCode 1.x).
+    pub target_ref: Option<String>,
+}
+
+/// What a provider rollback left (`rollbackThread`'s snapshot).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProviderRewound {
+    /// The native thread the conversation goes on in, when the rewind moved it.
+    pub native_thread: Option<String>,
+    /// The conversation's head after it (`nativeConversationHeadRef`), when the rewind says:
+    /// `Some(None)` clears it.
+    pub head: Option<Option<String>>,
+}
+
 /// A repository a thread checkpoints in its own scope (see
 /// [`Workspace::checkpoint_repositories`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -302,14 +326,14 @@ pub trait Workspace: MaybeSendSync {
         let _ = (cwd, tree, nested);
         boxed_future(async { Err("This workspace cannot restore checkpoint files.".to_owned()) })
     }
-    /// Rewinds the provider thread a turn of `spec` would resume by its last `num_turns` turns
-    /// (`rollbackThread`). A workspace that cannot refuses.
+    /// Rewinds the provider thread a turn of `spec` would resume (`rollbackThread`), as
+    /// `rewind` says, and what it left. A workspace that cannot refuses.
     fn rollback_provider_thread<'a>(
         &'a self,
         spec: TurnSpec,
-        num_turns: u32,
-    ) -> WorkspaceFuture<'a, Result<(), String>> {
-        let _ = (spec, num_turns);
+        rewind: ProviderRewind,
+    ) -> WorkspaceFuture<'a, Result<ProviderRewound, String>> {
+        let _ = (spec, rewind);
         boxed_future(async {
             Err("This workspace cannot roll back provider conversations.".to_owned())
         })

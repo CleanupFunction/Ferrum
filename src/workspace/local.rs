@@ -298,9 +298,9 @@ impl Workspace for LocalWorkspace {
     fn rollback_provider_thread<'a>(
         &'a self,
         spec: TurnSpec,
-        num_turns: u32,
-    ) -> WorkspaceFuture<'a, Result<(), String>> {
-        crate::local_services::provider_turns::rollback(&self.providers, spec, num_turns).boxed()
+        rewind: crate::workspace::ProviderRewind,
+    ) -> WorkspaceFuture<'a, Result<crate::workspace::ProviderRewound, String>> {
+        crate::local_services::provider_turns::rollback(&self.providers, spec, rewind).boxed()
     }
     fn provider_models<'a>(
         &'a self,

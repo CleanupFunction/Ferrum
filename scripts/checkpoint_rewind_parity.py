@@ -130,16 +130,58 @@ def rewind_requests(log):
     return out
 
 
-def flow(server, root, restore_files, log=None):
+def opencode_rewind_requests(log):
+    """The requests the server sent the fake OpenCode 1.x to rewind its session, in order: listing
+    its messages, forking it at the boundary, and the fork's permission rules."""
+    out = []
+    path = Path(str(log) + ".http")
+    for line in (path.read_text().splitlines() if path.exists() else []):
+        if not line.startswith("{"):
+            continue
+        request = json.loads(line)
+        rewinding = (request["method"] == "GET" and request["path"].endswith("/message")) or \
+            (request["method"] == "POST" and request["path"].endswith("/fork")) or \
+            (request["method"] == "PATCH" and request["path"].startswith("/session/ses_fork"))
+        if rewinding:
+            body = request.get("body")
+            if isinstance(body, dict) and isinstance(body.get("messageID"), str):
+                body = {**body, "messageID": "<prompt>"}
+            out.append({"method": request["method"], "path": request["path"], "body": body})
+    return out
+
+
+def provider_thread(current):
+    """The active provider thread's native session and conversation head: the head by the run whose
+    provider turn it names (its native ref), as "turn N"."""
+    active = (current.get("thread") or {}).get("activeProviderThreadId")
+    ordinals = {run.get("id"): run.get("ordinal") for run in current.get("runs", [])}
+    attempts = {attempt.get("id"): ordinals.get(attempt.get("runId")) for attempt in current.get("attempts", [])}
+    turns = {(turn.get("nativeTurnRef") or {}).get("nativeId"): attempts.get(turn.get("runAttemptId"))
+             for turn in current.get("providerTurns", [])}
+    for record in current.get("providerThreads", []):
+        if record.get("id") == active:
+            head = (record.get("nativeConversationHeadRef") or {}).get("nativeId")
+            return {"nativeThreadRef": (record.get("nativeThreadRef") or {}).get("nativeId"),
+                    "nativeConversationHeadRef": None if head is None
+                    else f"turn {turns[head]}" if turns.get(head) else "<another id>"}
+    return None
+
+
+def flow(server, root, restore_files, log=None, provider="codex"):
     folder = root / "projects" / "app"
     project_repository(folder)
     http(server.url, "POST", "/api/projects/mutate", encode({
         "type": "project.create", "commandId": "create-project", "projectId": PROJECT,
         "title": "Rewind", "workspaceRoot": str(folder)}),
         {"Cookie": server.cookie, "Content-Type": "application/json"})
+    if provider == "opencode":
+        server.rpc("server.updateSettings", {"patch": {"providerInstances": {
+            "opencode": {"driver": "opencode", "enabled": True}}}})
+    model = {"instanceId": "opencode", "model": "anthropic/claude-opus-5-5"} if provider == "opencode" \
+        else {"instanceId": "codex", "model": "fixture"}
     launched = server.rpc("orchestration.launchThread", {
         "commandId": "launch", "threadId": THREAD, "projectId": PROJECT, "title": "Rewind",
-        "modelSelection": {"instanceId": "codex", "model": "fixture"}, "runtimeMode": "full-access",
+        "modelSelection": model, "runtimeMode": "full-access",
         "interactionMode": "default", "workspaceStrategy": {"type": "worktree", "baseRef": "main", "branch": "feature"},
         "initialMessage": {"text": "First turn", "attachments": []}})
     wait_for(server, settled_with(1), 60)
@@ -162,7 +204,11 @@ def flow(server, root, restore_files, log=None):
     time.sleep(0.5)
     final = projection(server)
     record["after the rollback"] = {"files": files(worktree), **summary(final)}
-    record["provider rewind requests"] = rewind_requests(log)
+    if provider == "opencode":
+        record["provider rewind requests"] = opencode_rewind_requests(log)
+        record["provider thread after the rollback"] = provider_thread(final)
+    else:
+        record["provider rewind requests"] = rewind_requests(log)
     return record
 
 
@@ -174,10 +220,24 @@ def rewind_without_files(server, root, log):
     return flow(server, root, False, log)
 
 
-FLOWS = (("rewind to turn 1", rewind), ("rewind to turn 1 without files", rewind_without_files))
+def rewind_opencode(server, root, log):
+    return flow(server, root, None, log, provider="opencode")
 
 
-def scenario(tmp, name):
+FLOWS = (("rewind to turn 1", rewind, "codex"),
+         ("rewind to turn 1 without files", rewind_without_files, "codex"),
+         # OpenCode 1.x forks its session before the second turn's prompt and the thread goes on
+         # in the fork.
+         ("opencode rewind to turn 1", rewind_opencode, "opencode"))
+
+
+def scenario(tmp, name, provider="codex"):
+    if provider == "opencode":
+        steps = json.loads((FIXTURES / "opencode_two_turns.json").read_text())
+        steps["serve"]["conversations"] = True
+        path = tmp / f"{name}.json"
+        path.write_text(json.dumps(steps))
+        return path
     steps = json.loads((FIXTURES / "codex_two_turns_rollback.json").read_text())
     starts = [i for i, step in enumerate(steps["steps"]) if step.get("expect") == "turn/start"]
     for at, written in reversed(list(zip(starts, TURN_FILES))):
@@ -196,12 +256,12 @@ def mask(value, tmp):
     return json.loads(TIME.sub("<time>", UUID.sub("<uuid>", text)))
 
 
-def start(stack, side, name, command, tmp):
+def start(stack, side, name, command, tmp, provider="codex"):
     fake_bin = tmp / f"{side}-{name}-bin"
-    write_fake_clis(fake_bin, {"codex"})
+    write_fake_clis(fake_bin, {provider})
     log = tmp / f"{side}-{name}-provider.log"
     env = {**GIT_ISOLATION, "FAKE_PROVIDER_CLI": str(FIXTURES / "fake_cli.py"), "FAKE_PROVIDER_LOG": str(log),
-           "FAKE_PROVIDER_SCENARIO": str(scenario(tmp, f"{side}-{name}")),
+           "FAKE_PROVIDER_SCENARIO": str(scenario(tmp, f"{side}-{name}", provider)),
            "PATH": os.pathsep.join([str(fake_bin), path_without(PROVIDER_CLIS | RELAY_TOOLS, tmp / f"{side}-{name}-hidden")])}
     root = tmp / side / name
     return Server(stack, command, root, secrets.token_urlsafe(32), secrets.token_bytes(32), env), root, log
@@ -219,9 +279,9 @@ def main():
         GIT_ISOLATION.update(isolated_git_env(tmp / "git"))
         for side, command in (("original", args.original_command), ("rust", args.rust_command)):
             record = {}
-            for name, run in FLOWS:
+            for name, run, provider in FLOWS:
                 with ExitStack() as stack:
-                    server, root, log = start(stack, side, name.replace(" ", "-"), command, tmp)
+                    server, root, log = start(stack, side, name.replace(" ", "-"), command, tmp, provider)
                     record.update({f"{name}: {key}": value for key, value in run(server, root, log).items()})
             results[side] = mask(record, tmp)
     if args.dump:

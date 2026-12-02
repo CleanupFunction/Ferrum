@@ -23,7 +23,9 @@ one repeating, and an event {"sleep": seconds} pauses the stream. Text
 "{{body.<field>}}" in an event becomes that field of the request's JSON body
 (the message id T3 gave a prompt). With "serve": {"persist": true}, each sequence's position
 is kept in FAKE_PROVIDER_LOG.fake-opencode-state, so an `opencode serve` started again after a
-server restart continues each sequence. A route with "status": 204 answers with no
+server restart continues each sequence. With "serve": {"conversations": true}, the fake keeps each
+session's prompts and answers `GET /session/<id>/message`, `POST /session/<id>/fork`, and `GET`
+and `PATCH` on a fork from them (see `conversation_route`). A route with "status": 204 answers with no
 body. Every launch appends its arguments to
 FAKE_PROVIDER_LOG.args (with the port replaced by PORT), and every request
 `METHOD /path` to one of OpenCode's routes (plus " basic" when it carries
@@ -122,6 +124,56 @@ def wait_for_title_gate():
         time.sleep(0.05)
 
 
+# With "serve": {"conversations": true}, each session's prompts, by the message id the client gave
+# each (`prompt_async`), so the session's messages can be listed and forked at one of them.
+conversations = {}
+forks = []
+
+
+def session_record(session):
+    """A session as `GET /session/<id>` answers: the scenario's `ses_1`, under `session`'s id."""
+    template = routes.get("GET /session/ses_1", {}).get("body", {})
+    return {**(template if isinstance(template, dict) else {}), "id": session}
+
+
+def conversation_route(method, path, raw):
+    """A session's messages and forks, when the scenario keeps conversations: `prompt_async` is
+    recorded (and answered from the routes), `GET .../message` lists each prompt's user message
+    and a reply, `POST .../fork` copies the messages before `messageID` into a new session, and
+    `GET` and `PATCH` on a fork answer it."""
+    if not serve.get("conversations"):
+        return None
+    match = re.match(r"^/session/([^/]+)(/[a-z_]+)?$", path)
+    if not match:
+        return None
+    session, rest = match.group(1), match.group(2) or ""
+    try:
+        body = json.loads(raw) if raw else {}
+    except ValueError:
+        body = {}
+    if method == "POST" and rest == "/prompt_async" and isinstance(body, dict):
+        conversations.setdefault(session, []).append(body.get("messageID"))
+        return None
+    if method == "GET" and rest == "/message":
+        messages = []
+        for message in conversations.get(session, []):
+            messages.append({"info": {"id": message, "sessionID": session, "role": "user"}, "parts": []})
+            messages.append({"info": {"id": f"{message}-reply", "sessionID": session, "role": "assistant"},
+                             "parts": []})
+        return {"body": messages}
+    if method == "POST" and rest == "/fork":
+        prompts = conversations.get(session, [])
+        boundary = body.get("messageID") if isinstance(body, dict) else None
+        kept = prompts[:prompts.index(boundary)] if boundary in prompts else list(prompts)
+        fork = f"ses_fork_{len(forks) + 1}"
+        forks.append(fork)
+        conversations[fork] = kept
+        return {"body": session_record(fork)}
+    if method in ("GET", "PATCH") and rest == "" and session in forks:
+        return {"body": session_record(session)}
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def answer(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -149,7 +201,8 @@ class Handler(BaseHTTPRequestHandler):
         # A session's prompt is a title being generated.
         if self.command == "POST" and re.match(r"^(?:/session/[^/]+/message|/api/session/[^/]+/prompt)$", path):
             wait_for_title_gate()
-        route = routes.get(key, {"status": 404, "body": {"error": "not found"}})
+        route = conversation_route(self.command, path, raw) or \
+            routes.get(key, {"status": 404, "body": {"error": "not found"}})
         if route.get("sse"):
             return self.stream()
         if "sequence" in route:
