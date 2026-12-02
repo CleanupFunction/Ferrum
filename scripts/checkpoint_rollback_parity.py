@@ -37,6 +37,12 @@ Task folder:
   turn writes `a/README.md` too, and the hand edits also change `a/README.md` and add
   `a/extra.txt`. The rollback restores both folders: `a`'s from its own checkpoint. Compared
   too: `a`'s `git status` and branch.
+- linked project folder: the project folder is no repository but holds repositories `a` and
+  `b`, so its task folder links the project's files and holds `a`'s and `b`'s worktrees. The
+  thread's own folder has no snapshot (its checkpoints are missing); the rollback restores
+  `a` from its own checkpoint.
+- linked project folder unchanged: the same, but the turn changed no repository:
+  with nothing to go back to, the rollback is refused as missing.
 - task folder with a locked repository: the same, with Git's index lock held in `a`'s
   worktree: `a` cannot be restored, so the project's worktree, restored first, is put back
   too, and the thread records the index-lock message.
@@ -128,13 +134,14 @@ def hand_edits(folder):
     (folder / "keep.log").write_text("ignored\n")
 
 
-def state(server, folder):
+def state(server, folder, repo=None):
     current = projection(server)
     thread = current.get("thread", {})
+    repo = repo or folder
     return {
         "files": files(folder),
-        "status": git("-C", str(folder), "status", "--porcelain=v1", "-uall"),
-        "branch": git("-C", str(folder), "rev-parse", "--abbrev-ref", "HEAD"),
+        "status": git("-C", str(repo), "status", "--porcelain=v1", "-uall"),
+        "branch": git("-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"),
         "rollbackFailure": thread.get("rollbackFailure"),
         "rollbackUnrestored": thread.get("rollbackUnrestored", "<absent>"),
         "runs": [r.get("status") for r in current.get("runs", [])],
@@ -145,9 +152,21 @@ def state(server, folder):
 
 
 def flow(server, root, strategy, restore_files, before=None, change=None, target_of=None, nested=False,
-         fails=False):
+         fails=False, linked=False):
     folder = root / "projects" / "app"
-    project_repository(folder)
+    if linked:
+        # A plain folder holding two repositories, with a file of its own.
+        folder.mkdir(parents=True)
+        (folder / "AGENTS.md").write_text("Notes for agents\n")
+        for name in ("a", "b"):
+            repo = folder / name
+            repo.mkdir()
+            git("init", "-qb", "main", str(repo))
+            (repo / "README.md").write_text(f"{name}\n")
+            git("-C", str(repo), "add", ".")
+            git("-C", str(repo), "-c", "user.email=test@example.test", "-c", "user.name=Parity", "commit", "-qm", "Fixture")
+    else:
+        project_repository(folder)
     if nested:
         inner = folder / "a"
         inner.mkdir()
@@ -174,9 +193,15 @@ def flow(server, root, strategy, restore_files, before=None, change=None, target
     current = wait_for(server, settled, 60)
     worktree = Path(current.get("thread", {}).get("worktreePath") or folder)
     record = {"launch": launched.get("_tag"), "worktree is the project": worktree == folder}
-    head = git("-C", str(worktree), "rev-parse", "HEAD")
+    # A linked project folder is no repository: its Git state is `a`'s.
+    repo = worktree / "a" if linked else worktree
+    head = git("-C", str(repo), "rev-parse", "HEAD")
     record["after the turn"] = files(worktree)
-    hand_edits(worktree)
+    if linked:
+        (worktree / "a" / "README.md").write_text("a edited by hand\n")
+        (worktree / "a" / "extra.txt").write_text("added by hand\n")
+    else:
+        hand_edits(worktree)
     if nested:
         (worktree / "a" / "README.md").write_text("a edited by hand\n")
         (worktree / "a" / "extra.txt").write_text("added by hand\n")
@@ -200,8 +225,8 @@ def flow(server, root, strategy, restore_files, before=None, change=None, target
     wait_for(server, failed if fails else lambda p: files(worktree) != edited or failed(p),
              15 if fails else 10 if restore_files is None and reply.get("_tag") == "Success" else 2)
     time.sleep(0.5)
-    record["after the rollback"] = state(server, worktree)
-    record["head moved"] = git("-C", str(worktree), "rev-parse", "HEAD") != head
+    record["after the rollback"] = state(server, worktree, repo)
+    record["head moved"] = git("-C", str(repo), "rev-parse", "HEAD") != head
     if nested:
         record["a after the rollback"] = {
             "status": git("-C", str(worktree / "a"), "status", "--porcelain=v1", "-uall"),
@@ -316,7 +341,13 @@ def task_folder_locked(server, root):
     return flow(server, root, WORKTREE, None, nested=True, before=lock, fails=True)
 
 
+def linked_project_folder(server, root):
+    return flow(server, root, {"type": "worktree", "baseRef": "HEAD", "branch": "feature"}, None, linked=True)
+
+
 FLOWS = (("restore latest", restore_latest),
+         ("linked project folder", linked_project_folder),
+         ("linked project folder unchanged", linked_project_folder),
          ("task folder", task_folder),
          ("task folder with a locked repository", task_folder_locked),
          ("wrong scope", wrong_scope),
@@ -334,7 +365,9 @@ FLOWS = (("restore latest", restore_latest),
 def scenario(tmp, name):
     steps = json.loads((FIXTURES / "codex_turn.json").read_text())
     at = next(i for i, step in enumerate(steps["steps"]) if step.get("expect") == "turn/start")
-    written = CLONE_FILES if "repository-checkpoint" in name else \
+    written = {} if "folder-unchanged" in name else \
+        {"a/README.md": "a from the turn\n"} if "linked" in name else \
+        CLONE_FILES if "repository-checkpoint" in name else \
         {**TURN_FILES, "a/README.md": "a from the turn\n"} if "task-folder" in name else TURN_FILES
     steps["steps"].insert(at + 1, {"writeFiles": written})
     path = tmp / f"{name}.json"

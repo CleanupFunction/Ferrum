@@ -92,9 +92,32 @@ pub(crate) struct CheckpointRestore {
     pub(crate) request_id: String,
     /// The folder to restore; `None` rewinds the conversation only (`restoreFiles: false`).
     pub(crate) cwd: Option<String>,
-    pub(crate) tree: String,
+    /// The checkpoint of the thread's own folder, `None` when it has none (missing).
+    pub(crate) tree: Option<String>,
     /// The run whose checkpoint the thread goes back to (0: the thread's start).
     pub(crate) target: u64,
+}
+
+/// `repositoryRewindCheckpoint`: the checkpoint a repository goes back to for the rollback to
+/// run `target`: its first usable one from the target on, unless that is a later run's own
+/// (it holds that run's changes) or a run of its that left no tree lies before it.
+pub(crate) fn rewind_checkpoint(
+    checkpoints: &[&crate::RepositoryCheckpoint],
+    target: u64,
+) -> Option<String> {
+    let first = checkpoints.iter().find(|checkpoint| {
+        checkpoint.ordinal >= target && !checkpoint.missing && !checkpoint.stale
+    })?;
+    if first.ordinal != target && !first.baseline {
+        return None;
+    }
+    let gap = checkpoints.iter().any(|checkpoint| {
+        !checkpoint.baseline
+            && checkpoint.missing
+            && checkpoint.ordinal > target
+            && checkpoint.ordinal < first.ordinal
+    });
+    (!gap).then(|| first.tree.clone())
 }
 
 /// `SHARED_WORKSPACE_RESTORE_MESSAGE`.
@@ -3407,7 +3430,36 @@ async fn apply_command<H: CommandHost>(
                     None => format!("Checkpoint {checkpoint_id} was not found."),
                 }));
             };
-            if !target.ready && command.get("restoreFiles").and_then(Value::as_bool) != Some(false)
+            // A thread folder with no snapshot (a linked project folder) still rolls back when
+            // one of its repositories has a checkpoint to go back to.
+            let repository_target =
+                state
+                    .store
+                    .read()
+                    .await
+                    .threads
+                    .get(thread_id)
+                    .is_some_and(|thread| {
+                        let mut paths: Vec<&str> = thread
+                            .repository_checkpoints
+                            .iter()
+                            .map(|checkpoint| checkpoint.repository_path.as_str())
+                            .collect();
+                        paths.sort_unstable();
+                        paths.dedup();
+                        paths.into_iter().any(|path| {
+                            let mut checkpoints: Vec<&crate::RepositoryCheckpoint> = thread
+                                .repository_checkpoints
+                                .iter()
+                                .filter(|checkpoint| checkpoint.repository_path == path)
+                                .collect();
+                            checkpoints.sort_by_key(|checkpoint| checkpoint.ordinal);
+                            rewind_checkpoint(&checkpoints, target.turn_count).is_some()
+                        })
+                    });
+            if !target.ready
+                && !repository_target
+                && command.get("restoreFiles").and_then(Value::as_bool) != Some(false)
             {
                 return Err(anyhow::anyhow!(format!(
                     "Checkpoint {checkpoint_id} is missing and cannot be restored."
@@ -3476,7 +3528,7 @@ async fn apply_command<H: CommandHost>(
                 thread_id: thread_id.to_owned(),
                 request_id: receipt.command_id.clone(),
                 cwd: worktree.filter(|_| restore_files),
-                tree: target.tree.clone(),
+                tree: target.ready.then(|| target.tree.clone()),
                 target: target.turn_count,
             });
             return Ok(second.id);
