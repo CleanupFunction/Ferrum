@@ -228,25 +228,6 @@ struct Target {
     nested: Vec<String>,
 }
 
-/// `repositoryRewindCheckpoint`: the checkpoint a repository goes back to for the rollback to
-/// run `target`: its first usable one from the target on, unless that is a later run's own
-/// (it holds that run's changes) or a run of its that left no tree lies before it.
-fn rewind_checkpoint(checkpoints: &[&crate::RepositoryCheckpoint], target: u64) -> Option<String> {
-    let first = checkpoints.iter().find(|checkpoint| {
-        checkpoint.ordinal >= target && !checkpoint.missing && !checkpoint.stale
-    })?;
-    if first.ordinal != target && !first.baseline {
-        return None;
-    }
-    let gap = checkpoints.iter().any(|checkpoint| {
-        !checkpoint.baseline
-            && checkpoint.missing
-            && checkpoint.ordinal > target
-            && checkpoint.ordinal < first.ordinal
-    });
-    (!gap).then(|| first.tree.clone())
-}
-
 /// What the rollback restores: the thread's folder, then, for a thread in a task folder, each
 /// repository it checkpoints that has a checkpoint to go back to (in their order); and the
 /// names of those it leaves as they are although a later run recorded them.
@@ -268,11 +249,16 @@ async fn targets(
             .map(|repository| repository.cwd.clone())
             .collect()
     };
-    let mut targets = vec![Target {
-        cwd: cwd.to_owned(),
-        tree: effect.tree.clone(),
-        nested: others(cwd),
-    }];
+    // A thread's folder whose checkpoint is missing (a linked project folder) is left as is.
+    let mut targets: Vec<Target> = effect
+        .tree
+        .iter()
+        .map(|tree| Target {
+            cwd: cwd.to_owned(),
+            tree: tree.clone(),
+            nested: others(cwd),
+        })
+        .collect();
     let mut unrestorable = Vec::new();
     // Only a task folder's repositories are the thread's own to restore.
     if crate::task_folders::find_containing(&state.local.data_dir, cwd).is_none() {
@@ -289,7 +275,7 @@ async fn targets(
             .filter(|checkpoint| checkpoint.repository_path == repository.repository_path)
             .collect();
         checkpoints.sort_by_key(|checkpoint| checkpoint.ordinal);
-        match rewind_checkpoint(&checkpoints, effect.target) {
+        match crate::orchestration::rewind_checkpoint(&checkpoints, effect.target) {
             Some(tree) => targets.push(Target {
                 cwd: repository.cwd.clone(),
                 tree,
