@@ -268,7 +268,155 @@ pub(super) struct Shared {
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+/// `promptOf`: the prompt a turn sent, when its native ref names one (`msg_…`).
+fn prompt_of(reference: Option<&str>) -> Option<&str> {
+    reference.filter(|id| id.starts_with("msg_"))
+}
+
+/// `boundaryAfter`: the first later turn's prompt that the session still holds. A later turn
+/// with neither a prompt nor a wake (an earlier T3 Code version's) cannot be cut.
+fn boundary_after(
+    later: &[Option<String>],
+    prompts: &HashSet<String>,
+) -> Result<Option<String>, String> {
+    if later.iter().any(|reference| {
+        prompt_of(reference.as_deref()).is_none()
+            && !reference.as_deref().is_some_and(|id| id.contains(":wake:"))
+    }) {
+        return Err(
+            "This OpenCode conversation has turns from an earlier T3 Code version, so it can't be cut there."
+                .into(),
+        );
+    }
+    Ok(later
+        .iter()
+        .filter_map(|reference| prompt_of(reference.as_deref()))
+        .find(|prompt| prompts.contains(*prompt))
+        .map(str::to_owned))
+}
+
+/// `rollbackThread`: reverts the thread's OpenCode 2 session before the first dropped turn's
+/// prompt (`session.revert.stage` without files, then `commit`), once OpenCode says it is quiet,
+/// and reads its history back; the conversation's head is its last user message.
+pub(super) async fn rollback(
+    shared: &Shared,
+    session: &str,
+    rewind: &crate::workspace::ProviderRewind,
+) -> Result<crate::workspace::ProviderRewound, String> {
+    let path = format!("/api/session/{}", opencode::encode(session));
+    // `ensureQuiet`: a session this server has not seen settle is checked with OpenCode.
+    let settled = shared
+        .threads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|thread| thread.session == session && !thread.unsettled);
+    if !settled {
+        let active = shared
+            .call(
+                reqwest::Method::GET,
+                "/api/session/active",
+                None,
+                None,
+                REQUEST_TIMEOUT,
+            )
+            .await
+            .map_err(|error| error.message)?;
+        if active.get(session).is_some() {
+            return Err(format!(
+                "Cannot roll back OpenCode session {session} while it is still working"
+            ));
+        }
+    }
+    let prompts: HashSet<String> = shared
+        .messages(&path, "limit=100")
+        .await?
+        .iter()
+        .filter(|message| matches!(message["type"].as_str(), Some("user" | "synthetic")))
+        .filter_map(|message| message["id"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(boundary) = boundary_after(&rewind.later, &prompts)? {
+        let staged = shared
+            .call(
+                reqwest::Method::POST,
+                &format!("{path}/revert/stage"),
+                None,
+                Some(&json!({"messageID": boundary, "files": false})),
+                REQUEST_TIMEOUT,
+            )
+            .await;
+        let committed = match staged {
+            Ok(_) => {
+                shared
+                    .call(
+                        reqwest::Method::POST,
+                        &format!("{path}/revert/commit"),
+                        None,
+                        None,
+                        REQUEST_TIMEOUT,
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = committed {
+            // `clearRevert`: a staged revert must not hold the session.
+            let _ = shared
+                .call(
+                    reqwest::Method::DELETE,
+                    &format!("{path}/revert"),
+                    None,
+                    None,
+                    REQUEST_TIMEOUT,
+                )
+                .await;
+            return Err(error.message);
+        }
+    }
+    let history = shared.messages(&path, "limit=100&order=asc").await?;
+    let head = history
+        .iter()
+        .rev()
+        .find(|message| message["type"] == "user")
+        .and_then(|message| message["id"].as_str())
+        .map(str::to_owned);
+    Ok(crate::workspace::ProviderRewound {
+        native_thread: None,
+        head: Some(head),
+    })
+}
+
 impl Shared {
+    /// A session's messages, page by page (`paginate`): later pages drop the order and follow
+    /// the cursor.
+    async fn messages(&self, path: &str, query: &str) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        let mut query = query.to_owned();
+        loop {
+            let page = self
+                .call(
+                    reqwest::Method::GET,
+                    &format!("{path}/message?{query}"),
+                    None,
+                    None,
+                    REQUEST_TIMEOUT,
+                )
+                .await
+                .map_err(|error| error.message)?;
+            let data = page["data"].as_array().cloned().unwrap_or_default();
+            let next = page["cursor"]["next"].clone();
+            let empty = data.is_empty();
+            out.extend(data);
+            if empty || next.is_null() {
+                return Ok(out);
+            }
+            let cursor = next
+                .as_str()
+                .map_or_else(|| next.to_string(), str::to_owned);
+            query = format!("limit=100&cursor={}", opencode::encode(&cursor));
+        }
+    }
+
     fn dead(&self) -> Option<ProviderFailure> {
         self.failure
             .lock()

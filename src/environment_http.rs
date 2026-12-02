@@ -134,11 +134,23 @@ pub(super) async fn thread_snapshot(
         let subagents = projection["subagents"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        let options = crate::thread_history::PageOptions {
-            through_entry_id: query.get("throughEntryId").map(String::as_str),
-            conversation_only: query.get("view").is_some_and(|view| view == "conversation"),
+        let mode = if query.get("view").is_some_and(|view| view == "work") {
+            Some(crate::thread_history::WorkMode::Work)
+        } else if query.get("deferWork").is_some_and(|v| v == "1") {
+            Some(crate::thread_history::WorkMode::Deferred)
+        } else {
+            None
         };
-        return match crate::thread_history::history_page(rows, subagents, &id, cursor, sequence, options) {
+        let page = thread.with_stored_turn_items(|stored| {
+            let work = crate::deferred_work::WorkContext::of(&projection, stored);
+            let options = crate::thread_history::PageOptions {
+                through_entry_id: query.get("throughEntryId").map(String::as_str),
+                conversation_only: query.get("view").is_some_and(|view| view == "conversation"),
+                work: mode.map(|mode| (mode, &work)),
+            };
+            crate::thread_history::history_page(rows, subagents, &id, cursor, sequence, options)
+        });
+        return match page {
             Some(mut page) => {
                 if query.get("compactIds").is_some_and(|v| v == "1") {
                     crate::compact_ids::with_id_table(&mut page, None);
@@ -156,6 +168,7 @@ pub(super) async fn thread_snapshot(
             &json!({"acceptBoundedSnapshot": true,
                 "acceptCompactTurnItems": flag("compactTurnItems"),
                 "acceptDedupedBodies": flag("dedupeBodies"),
+                "acceptDeferredWork": flag("deferWork"),
                 "acceptCompactIds": flag("compactIds")}),
         );
         out.as_object_mut().expect("snapshot").shift_remove("kind");

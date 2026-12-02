@@ -386,6 +386,152 @@ fn window_kept(
     })
 }
 
+const TAIL_ROWS: i64 = 502;
+const SNAPSHOT_ROWS: i64 = 77;
+const MAX_TURN_ITEMS: i64 = 500;
+const DEFERRED_TYPES: &str =
+    "('command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool')";
+
+/// `eligible`: the timeline's rows (`TIMELINE`) with what deferring reads of each: its run's
+/// status, and its attempt (its run's newest whose root is the item's node's root) and status.
+fn eligible() -> String {
+    let from = TIMELINE.replacen(
+        "WHERE item.thread_id = ?1",
+        "LEFT JOIN orchestration_v2_projection_nodes AS node ON node.node_id = item.node_id
+    LEFT JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.attempt_id = (
+      SELECT attempt_id FROM orchestration_v2_projection_run_attempts
+      WHERE run_id = item.run_id AND root_node_id = COALESCE(node.root_node_id, item.node_id)
+      ORDER BY attempt_ordinal DESC LIMIT 1)
+    WHERE item.thread_id = ?1",
+        1,
+    );
+    format!(
+        "WITH eligible AS NOT MATERIALIZED (
+          SELECT item.ordinal, item.turn_item_id, item.run_id, item.type, item.status,
+            item.inline_work_output, run.status AS run_status,
+            attempt.attempt_id, attempt.status AS attempt_status
+          {from})"
+    )
+}
+
+/// `tailWorkStart`: where a deferred window's work starts (?1 thread, ?2 boundary ordinal, ?3
+/// the newest user turn's ordinal, ?4 `tailRows`, ?5 the row limit, ?6 `maxTurnItems`), and
+/// whether the newest user turn is longer than a window (`long_turn`).
+fn tail_work_start() -> String {
+    format!(
+        "{}, live_run AS (
+          SELECT live.run_id FROM orchestration_v2_projection_runs AS live
+          WHERE live.thread_id = ?1
+            AND live.status IN ('queued','preparing','starting','running','waiting')
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_run_attempts
+              WHERE run_id = live.run_id AND status = 'superseded')
+          ORDER BY +live.ordinal ASC LIMIT 1
+        ), visible_tail AS (
+          SELECT ordinal FROM (
+            SELECT ordinal FROM eligible
+            WHERE ordinal >= ?2 AND type NOT IN {DEFERRED_TYPES}
+            ORDER BY ordinal DESC LIMIT ?4)
+          UNION
+          SELECT ordinal FROM (
+            SELECT live_item.ordinal FROM orchestration_v2_projection_turn_items AS live_item
+            WHERE live_item.run_id = (SELECT run_id FROM live_run)
+              AND +live_item.thread_id = ?1 AND live_item.ordinal >= ?2
+            ORDER BY live_item.ordinal DESC LIMIT ?4)
+          ORDER BY ordinal DESC LIMIT ?4
+        ), turn AS (
+          SELECT (SELECT COUNT(*) FROM visible_tail WHERE ordinal >= ?3) > ?6 AS long_turn
+        ), tail AS (
+          SELECT visible_tail.ordinal FROM visible_tail ORDER BY visible_tail.ordinal DESC
+          LIMIT 1 OFFSET (SELECT MAX(CASE WHEN long_turn THEN ?5 ELSE ?4 END, 1) - 1 FROM turn)
+        ), tail_runs AS (
+          SELECT DISTINCT item.run_id FROM tail CROSS JOIN eligible AS item
+          WHERE item.ordinal >= tail.ordinal AND item.run_id IS NOT NULL
+        )
+        SELECT MIN(MIN(CASE
+          WHEN (SELECT status FROM orchestration_v2_projection_runs
+            WHERE run_id = tail_runs.run_id) IS NOT 'completed'
+            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts
+              WHERE run_id = tail_runs.run_id AND status = 'superseded') THEN tail.ordinal
+          ELSE COALESCE(
+            (SELECT start.ordinal FROM eligible AS start
+              WHERE start.run_id = tail_runs.run_id AND start.type = 'user_message'
+                AND start.ordinal <= tail.ordinal
+              ORDER BY start.ordinal DESC LIMIT 1),
+            (SELECT MIN(first.ordinal) FROM orchestration_v2_projection_turn_items AS first
+              WHERE first.thread_id = ?1 AND first.run_id = tail_runs.run_id),
+            tail.ordinal)
+        END, tail.ordinal)) AS ordinal, (SELECT long_turn FROM turn) AS long_turn
+        FROM tail LEFT JOIN tail_runs",
+        eligible()
+    )
+}
+
+/// The rows of a deferred window (?1 thread, ?2 where its work starts, ?3 the newest user turn's
+/// ordinal, ?4 the boundary's, ?5 `long_turn`): finished work groups of more than
+/// `THREAD_HISTORY_INLINE_WORK_ITEM_LIMIT` rows folded into their first row, then the newest rows
+/// up to the row limit; a group's first row with its last row's ordinal and id and its size.
+fn deferred_window() -> String {
+    format!(
+        "{}, blocked_runs AS MATERIALIZED (
+          SELECT DISTINCT run_id FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ?1 AND run_id IS NOT NULL
+            AND run_id IN (
+              SELECT run_id FROM eligible
+              WHERE ordinal >= ?2 AND run_id IS NOT NULL
+                AND (run_status = 'completed' OR attempt_status = 'superseded'))
+            AND (type IN ('run_interrupt_request', 'run_interrupt_result')
+              OR (type = 'error' AND status = 'failed' AND parent_item_id IS NULL))
+        ), work_segments AS (
+          SELECT ordinal, turn_item_id, run_id, type, attempt_id,
+            MAX(CASE WHEN type = 'user_message' THEN ordinal ELSE 0 END)
+              OVER (PARTITION BY run_id ORDER BY ordinal) AS segment,
+            CASE WHEN status = 'completed'
+              AND (run_status = 'completed' OR attempt_status = 'superseded')
+              AND type IN {DEFERRED_TYPES}
+              AND inline_work_output = 0
+              AND run_id NOT IN (SELECT run_id FROM blocked_runs)
+              THEN 1 ELSE 0 END AS can_defer
+          FROM eligible WHERE ordinal >= ?2
+        ), deferred_work AS (
+          SELECT run_id, segment, attempt_id, MIN(ordinal) AS first_ordinal,
+            MAX(ordinal) AS last_ordinal, COUNT(*) AS item_count
+          FROM work_segments WHERE can_defer = 1
+          GROUP BY run_id, segment, attempt_id HAVING COUNT(*) > {}
+        ), window_items AS (
+          SELECT item.ordinal, item.turn_item_id, item.run_id, item.type
+          FROM work_segments item LEFT JOIN deferred_work deferred
+            ON deferred.run_id = item.run_id AND deferred.segment = item.segment
+            AND deferred.attempt_id IS item.attempt_id
+          WHERE item.can_defer = 0 OR deferred.run_id IS NULL
+            OR item.ordinal = deferred.first_ordinal
+        ), latest_user_turn AS (
+          SELECT COUNT(*) AS row_count FROM (
+            SELECT 1 FROM window_items WHERE ordinal >= ?3 LIMIT {})
+        ), selected AS (
+          SELECT ordinal, turn_item_id, run_id, type FROM window_items
+          WHERE ordinal >= ?4
+          ORDER BY ordinal DESC, turn_item_id DESC
+          LIMIT CASE
+            WHEN ?5 THEN {SNAPSHOT_ROWS}
+            WHEN (SELECT row_count FROM latest_user_turn) BETWEEN 1 AND {MAX_TURN_ITEMS}
+              THEN {TAIL_ROWS}
+            ELSE {SNAPSHOT_ROWS}
+          END
+        )
+        SELECT selected.turn_item_id, selected.type, selected.run_id,
+          deferred.last_ordinal, deferred.item_count,
+          (SELECT turn_item_id FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ?1 AND ordinal = deferred.last_ordinal
+            ORDER BY turn_item_id DESC LIMIT 1)
+        FROM selected LEFT JOIN deferred_work deferred
+          ON deferred.run_id = selected.run_id AND deferred.first_ordinal = selected.ordinal",
+        eligible(),
+        crate::deferred_work::INLINE_WORK_ITEM_LIMIT,
+        MAX_TURN_ITEMS + 1,
+    )
+}
+
 /// One thread's `window` (`getThreadSnapshotWindow`), chosen here as the database's queries choose
 /// it, `None` when the database has no row for the thread. Only the window's timeline rows are
 /// read: the anchors that start turns choose where it starts, its rows are read newest first up to
@@ -404,7 +550,8 @@ pub(crate) fn thread_window(
     // Where the window starts, and how many rows the newest user turn has from there on.
     let mut start: Option<(i64, String)> = None;
     let mut newest_turn_rows = None;
-    if window == crate::thread_history::Window::Snapshot {
+    let mut latest_ordinal: Option<i64> = None;
+    if window != crate::thread_history::Window::Read {
         let sql = format!(
             "SELECT item.turn_item_id, item.ordinal, item.type, item.run_id,
                 json_extract(item.payload_json, '$.inputIntent'),
@@ -429,6 +576,7 @@ pub(crate) fn thread_window(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let (boundary, latest) = crate::thread_history::window_anchors(&inputs, window);
         start = boundary.map(row_key);
+        latest_ordinal = latest.map(|latest| row_key(latest).0);
         if let Some(latest) = latest {
             let from = row_key(latest).max(start.clone().unwrap_or_default());
             let sql = format!(
@@ -454,10 +602,54 @@ pub(crate) fn thread_window(
             AND (?2 IS NULL OR (item.ordinal, item.turn_item_id) >= (?2, ?3))
         ORDER BY item.ordinal DESC, item.turn_item_id DESC LIMIT ?4"
     );
-    let (start_ordinal, start_id) = start.unzip();
+    let (start_ordinal, start_id) = start.clone().unzip();
     let mut kept: HashSet<String> = HashSet::new();
     let mut stopped: HashSet<String> = HashSet::new();
-    {
+    // Each folded group's first row's `deferredWork`.
+    let mut anchors: HashMap<String, Value> = HashMap::new();
+    let deferred = match latest_ordinal {
+        Some(latest) if window == crate::thread_history::Window::Deferred => Some(latest),
+        _ => None,
+    };
+    if let Some(latest) = deferred {
+        let boundary = start_ordinal.unwrap_or(0);
+        let (tail, long_turn): (Option<i64>, bool) =
+            conn.prepare_cached(&tail_work_start())?.query_row(
+                params![
+                    thread_id,
+                    boundary,
+                    latest,
+                    TAIL_ROWS,
+                    SNAPSHOT_ROWS,
+                    MAX_TURN_ITEMS
+                ],
+                |row| Ok((row.get(0)?, row.get::<_, Option<bool>>(1)?.unwrap_or(false))),
+            )?;
+        let work_start = boundary.max(tail.unwrap_or(0));
+        let mut statement = conn.prepare_cached(&deferred_window())?;
+        let mut rows =
+            statement.query(params![thread_id, work_start, latest, boundary, long_turn])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if row.get::<_, String>(1)? == "run_interrupt_result" {
+                if let Some(run) = row.get::<_, Option<String>>(2)? {
+                    stopped.insert(run);
+                }
+            }
+            let (last, count, last_id) = (
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            );
+            if let (Some(last), Some(count), Some(last_id)) = (last, count, last_id) {
+                anchors.insert(
+                    id.clone(),
+                    crate::deferred_work::deferred_work(thread_id, &last_id, last, count as usize),
+                );
+            }
+            kept.insert(id);
+        }
+    } else {
         let mut statement = conn.prepare_cached(&sql)?;
         let mut rows = statement.query(params![
             thread_id,
@@ -486,13 +678,18 @@ pub(crate) fn thread_window(
             kept.insert(id?);
         }
     }
-    let items = records(
+    let mut items = records(
         conn,
         "SELECT payload_json FROM orchestration_v2_projection_turn_items
             WHERE turn_item_id IN (SELECT value FROM json_each(?1))
             ORDER BY ordinal ASC, turn_item_id ASC",
         [id_list(kept.iter().map(String::as_str))],
     )?;
+    for item in &mut items {
+        if let Some(work) = item["id"].as_str().and_then(|id| anchors.remove(id)) {
+            item["deferredWork"] = work;
+        }
+    }
     // Pending requests' cards outside the window.
     let pending: Vec<&str> = projection["runtimeRequests"]
         .as_array()

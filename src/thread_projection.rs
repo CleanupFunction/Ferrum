@@ -1469,7 +1469,12 @@ impl Thread {
             crate::thread_history::bounded_snapshot_of_window(&projection, sequence)
         } else {
             self.with_stored_turn_items(|items| {
-                crate::thread_history::bounded_snapshot(&projection, sequence, items)
+                crate::thread_history::bounded_snapshot(
+                    &projection,
+                    sequence,
+                    items,
+                    options["acceptDeferredWork"] == true,
+                )
             })
         };
         projection = bounded;

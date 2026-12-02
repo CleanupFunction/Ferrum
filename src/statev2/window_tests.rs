@@ -13,9 +13,13 @@ fn whole_answer(thread_id: &str, records: Value, window: Window) -> Value {
     let projection = crate::thread_projection::wire_projection_of(thread_id, records);
     match window {
         Window::Read => crate::thread_history::bounded_read(&projection, 7, &items),
-        Window::Snapshot => {
-            let (bounded, cursor, more) =
-                crate::thread_history::bounded_snapshot(&projection, 7, &items);
+        Window::Snapshot | Window::Deferred => {
+            let (bounded, cursor, more) = crate::thread_history::bounded_snapshot(
+                &projection,
+                7,
+                &items,
+                window == Window::Deferred,
+            );
             json!([bounded, cursor, more])
         }
     }
@@ -30,7 +34,7 @@ fn window_answer(conn: &Connection, thread_id: &str, window: Window) -> (Value, 
     let projection = crate::thread_projection::wire_window_of(thread_id, records);
     let answer = match window {
         Window::Read => crate::thread_history::bounded_read_of_window(&projection, 7),
-        Window::Snapshot => {
+        Window::Snapshot | Window::Deferred => {
             let (bounded, cursor, more) =
                 crate::thread_history::bounded_snapshot_of_window(&projection, 7);
             json!([bounded, cursor, more])
@@ -48,7 +52,7 @@ fn a_window_read_answers_as_a_whole_read() {
         let whole = read::thread_projection(&conn, &id).unwrap().unwrap();
         let items = whole["turnItems"].as_array().unwrap().len();
         assert!(items > 700, "{id}");
-        for window in [Window::Read, Window::Snapshot] {
+        for window in [Window::Read, Window::Snapshot, Window::Deferred] {
             let (answer, read) = window_answer(&conn, &id, window);
             assert_eq!(
                 answer,
@@ -64,9 +68,32 @@ fn a_window_read_answers_as_a_whole_read() {
 }
 
 #[test]
+fn a_deferred_window_folds_a_long_finished_run_into_its_first_row() {
+    let (_home, conn) = seeded_wide(12, 700, 16);
+    let mut folded = 0;
+    for id in read::thread_ids(&conn).unwrap() {
+        let (answer, _) = window_answer(&conn, &id, Window::Deferred);
+        let rows = answer[0]["visibleTurnItems"].as_array().unwrap();
+        for row in rows {
+            let work = &row["item"]["deferredWork"];
+            if work.is_object() {
+                folded += 1;
+                assert!(work["itemCount"].as_u64().unwrap() > 150, "{work}");
+                assert!(
+                    crate::thread_history::decode_cursor(work["cursor"].as_str().unwrap())
+                        .unwrap()
+                        .inclusive
+                );
+            }
+        }
+    }
+    assert!(folded > 0, "some synthetic thread folds its work");
+}
+
+#[test]
 fn a_window_read_of_a_missing_thread_is_none() {
     let (_home, conn) = seeded_wide(1, 1, 1);
-    for window in [Window::Read, Window::Snapshot] {
+    for window in [Window::Read, Window::Snapshot, Window::Deferred] {
         assert!(read::thread_window(&conn, "thread:missing", window)
             .unwrap()
             .is_none());
@@ -92,7 +119,7 @@ fn a_window_read_answers_as_a_whole_read_on_a_real_database() {
             continue;
         };
         let whole_read = started.elapsed();
-        for window in [Window::Read, Window::Snapshot] {
+        for window in [Window::Read, Window::Snapshot, Window::Deferred] {
             let started = std::time::Instant::now();
             let (answer, _) = window_answer(&conn, &id, window);
             let window_read = started.elapsed();
