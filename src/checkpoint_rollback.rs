@@ -135,6 +135,59 @@ fn later_turn_refs(
         .collect()
 }
 
+/// The entry a Pi session is forked before (`piForkBoundary`): the first run after the target
+/// whose provider turn has a native ref. Only the common case is ported: that ref is the prompt's
+/// entry (strong), and that turn and the target ran in the thread's current session file. A
+/// rollback that would switch session files, or find an uncaptured prompt in the session's tree,
+/// fails instead of rewinding part of the conversation.
+fn pi_boundary(
+    thread: &crate::Thread,
+    target: u64,
+    current_file: &str,
+) -> Result<Option<String>, String> {
+    let file_of = |index: usize| {
+        thread
+            .runs
+            .get(index)
+            .and_then(|run| thread.provider.runs.get(&run.id))
+            .and_then(|record| record.native_thread_id.clone())
+    };
+    let later = thread
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index as u64 + 1 > target)
+        .find_map(|(index, run)| {
+            let record = thread.provider.runs.get(&run.id)?;
+            let reference = record.native_turn_ref.as_ref().filter(|r| !r.is_null())?;
+            Some((index, reference.clone()))
+        });
+    let Some((index, reference)) = later else {
+        return Ok(None);
+    };
+    let unsupported = |what: &str| {
+        Err(format!(
+            "Rolling back this Pi conversation needs {what}, which is not supported yet."
+        ))
+    };
+    let (Some(entry), true) = (
+        reference["nativeId"].as_str(),
+        reference["strength"] == "strong",
+    ) else {
+        return unsupported("its session tree read for an uncaptured prompt");
+    };
+    let target_file = usize::try_from(target)
+        .ok()
+        .and_then(|target| target.checked_sub(1))
+        .and_then(file_of);
+    if file_of(index).is_some_and(|file| file != current_file)
+        || target_file.is_some_and(|file| file != current_file)
+    {
+        return unsupported("a switch to an earlier session file");
+    }
+    Ok(Some(entry.to_owned()))
+}
+
 /// The native ref of the target run's provider turn: the conversation's head after the rewind.
 fn target_turn_ref(thread: &crate::Thread, target: u64) -> Option<String> {
     let run = thread
@@ -209,6 +262,17 @@ async fn rewind_provider(
                     turns: 1,
                     target_ref: target_turn_ref(thread, effect.target),
                     ..Default::default()
+                }
+            }
+            crate::workspace::provider::PI if runs_to_roll_back(thread, effect.target) => {
+                match pi_boundary(thread, effect.target, &native)? {
+                    Some(entry) => crate::workspace::ProviderRewind {
+                        turns: 1,
+                        boundary: Some(entry),
+                        ..Default::default()
+                    },
+                    // No later turn names where the session goes on: nothing to fork.
+                    None => return Ok(crate::workspace::ProviderRewound::default()),
                 }
             }
             _ => return Ok(crate::workspace::ProviderRewound::default()),

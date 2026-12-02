@@ -250,6 +250,10 @@ pub(crate) async fn rollback(
         }
         // Claude: nothing is sent; the held CLI (which still has the dropped turns) closes, and
         // the next turn resumes at the target turn's last message (the head).
+        crate::workspace::provider::PI => match rewind.boundary.clone() {
+            Some(entry) => pi::rollback(spec.clone(), provider, entry, processes.pi.clone()).await,
+            None => Ok(crate::workspace::ProviderRewound::default()),
+        },
         crate::workspace::provider::CLAUDE_AGENT => {
             if let Some(session) = provider.resume.as_deref().filter(|id| !id.is_empty()) {
                 processes.claude.close(session);

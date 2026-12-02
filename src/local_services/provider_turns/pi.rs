@@ -103,6 +103,19 @@ impl Sessions {
         None
     }
 
+    /// The thread's running process on `session`, however it was launched (a rollback runs no
+    /// turn, so its launch need not match); any other is left as it is.
+    fn take_live(&self, thread: &str, session: &str) -> Option<Pi> {
+        let mut live = self.live();
+        let entry = live.get_mut(thread)?;
+        if !entry.pi.cli.alive() || entry.pi.session_file != session {
+            return None;
+        }
+        let entry = live.remove(thread)?;
+        entry.idle.abort();
+        Some(entry.pi)
+    }
+
     fn keep(self: &Arc<Self>, thread: String, pi: Pi) {
         let sessions: Weak<Self> = Arc::downgrade(self);
         let key = thread.clone();
@@ -537,6 +550,89 @@ pub(super) async fn run(
         Ended::Stopped(end) => {
             sink.finish(end);
             pi.cli.stop().await;
+        }
+    }
+}
+
+/// `rollbackThread` for the common case: the thread's session file is forked before the first
+/// dropped turn's prompt entry (`fork`), the fork's file is the one Pi now runs (`get_state`), and
+/// its last entry is the conversation's head (`get_entries`). The running process, or a new one on
+/// the thread's session file, goes on in the fork; what turns applied to the session is applied
+/// again.
+pub(super) async fn rollback(
+    spec: TurnSpec,
+    provider: ProviderTurn,
+    entry: String,
+    sessions: Arc<Sessions>,
+) -> Result<crate::workspace::ProviderRewound, String> {
+    let thread = provider.app_thread_id.clone();
+    let launch = launch_key(&spec, &provider);
+    let resume = provider.resume.clone().filter(|id| !id.is_empty());
+    let live = resume
+        .as_deref()
+        .and_then(|session| sessions.take_live(&thread, session));
+    let mut pi = match live {
+        Some(pi) => pi,
+        None => {
+            open(
+                &spec,
+                &provider,
+                &sessions,
+                &thread,
+                launch,
+                resume.as_deref(),
+                None,
+            )
+            .await
+            .map_err(|failure| failure.message)?
+            .0
+        }
+    };
+    let described = |error: PiError| match error {
+        PiError::Closed => "Pi closed during the rollback.".to_owned(),
+        PiError::TimedOut => "Pi did not answer the rollback in time.".to_owned(),
+        PiError::Failed(text) => text.unwrap_or_else(|| "Pi refused the rollback.".to_owned()),
+    };
+    let result = async {
+        let forked = pi
+            .request(json!({"type": "fork", "entryId": entry}), REQUEST_TIMEOUT)
+            .await
+            .map_err(described)?;
+        if forked["cancelled"] == true {
+            return Err("A Pi extension cancelled the session fork".to_owned());
+        }
+        let state = pi
+            .ask("get_state", REQUEST_TIMEOUT)
+            .await
+            .map_err(described)?;
+        let Some(file) = state["sessionFile"].as_str().map(str::to_owned) else {
+            return Err("Pi fork did not return a persisted session file".to_owned());
+        };
+        let leaf = pi
+            .ask("get_entries", REQUEST_TIMEOUT)
+            .await
+            .ok()
+            .and_then(|entries| entries["leafId"].as_str().map(str::to_owned));
+        Ok((file, leaf))
+    }
+    .await;
+    match result {
+        Ok((file, leaf)) => {
+            pi.session_file = file.clone();
+            pi.leaf = leaf.clone();
+            pi.applied_model = None;
+            pi.applied_thinking = None;
+            pi.applied_title = None;
+            sessions.keep(thread, pi);
+            Ok(crate::workspace::ProviderRewound {
+                native_thread: Some(file),
+                head: Some(leaf),
+            })
+        }
+        Err(error) => {
+            // A process the rollback may have left in another session is not kept.
+            pi.cli.stop().await;
+            Err(error)
         }
     }
 }
