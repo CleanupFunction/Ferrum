@@ -86,7 +86,8 @@ Steps:
                              agent's command would (it must succeed)
 
 A request the scenario does not expect is answered from SIDE_REPLIES (or the
-scenario's own "replies" by method; a Pi RPC command from "piReplies" by type), so a client that reads its config or
+scenario's own "replies" by method; a Pi RPC command from "piReplies" by type; with
+"piSession": true, Pi's get_state, get_entries and fork from a session tree each prompt adds to), so a client that reads its config or
 account first still reaches the scripted steps. A Claude control request is
 answered from CONTROL_REPLIES (or "controlReplies" by subtype). A scenario
 with "silent": true answers nothing, as a CLI that hangs.
@@ -257,6 +258,12 @@ def answer(message):
         return
     method = message.get("method")
     kind = message.get("type")
+    if method is None and scenario.get("piSession") and kind in ("get_state", "get_entries", "fork"):
+        # Pi's RPC mode with a session tree (see `pi_session_reply`).
+        sys.stdout.write(json.dumps({"type": "response", "id": message.get("id"), "command": kind,
+                                     "success": True, "data": pi_session_reply(kind, message)}) + "\n")
+        sys.stdout.flush()
+        return
     if method is None and isinstance(kind, str) and kind in scenario.get("piReplies", {}):
         # Pi's RPC mode: a {"type": ..., "id": ...} command answered with a response record.
         sys.stdout.write(json.dumps({"type": "response", "id": message.get("id"), "command": kind,
@@ -282,6 +289,37 @@ def answer(message):
             "response": CONTROL_REPLIES.get(subtype, {})}}
         sys.stdout.write(json.dumps(reply) + "\n")
         sys.stdout.flush()
+
+
+# With "piSession": true, Pi's session tree: each session file's entries, and the current one.
+# A prompt adds its user entry and the reply's; `fork` starts a session file holding the entries
+# before the one named.
+pi_files = {"/pi-sessions/session-1.jsonl": [{"type": "model_change", "id": "e0", "parentId": None,
+                                               "timestamp": "2026-01-01T00:00:00.000Z"}]}
+pi_current = ["/pi-sessions/session-1.jsonl"]
+pi_next = [1]
+
+
+def pi_entry(role):
+    entries = pi_files[pi_current[0]]
+    entry = {"type": "message", "id": f"{role[0]}{pi_next[0]}", "parentId": entries[-1]["id"] if entries else None,
+             "timestamp": f"2026-01-01T00:00:{pi_next[0]:02d}.000Z", "message": {"role": role}}
+    pi_next[0] += 1
+    entries.append(entry)
+
+
+def pi_session_reply(kind, message):
+    entries = pi_files[pi_current[0]]
+    if kind == "get_state":
+        return {**scenario.get("piReplies", {}).get("get_state", {}), "sessionFile": pi_current[0]}
+    if kind == "get_entries":
+        return {"entries": entries, "leafId": entries[-1]["id"] if entries else None}
+    ids = [entry["id"] for entry in entries]
+    kept = entries[:ids.index(message.get("entryId"))] if message.get("entryId") in ids else list(entries)
+    fork = f"/pi-sessions/session-{len(pi_files) + 1}.jsonl"
+    pi_files[fork] = [dict(entry) for entry in kept]
+    pi_current[0] = fork
+    return {"text": "prompt", "cancelled": False}
 
 
 # The last request read with each method (for "$id:<method>").
@@ -311,6 +349,9 @@ def receive():
     except ValueError:
         return {}
     note_mcp_server(message)
+    if scenario.get("piSession") and isinstance(message, dict) and message.get("type") == "prompt":
+        pi_entry("user")
+        pi_entry("assistant")
     if isinstance(message, dict) and isinstance(message.get("method"), str) and "id" in message:
         last_by_method[message["method"]] = message
     return message
