@@ -287,7 +287,7 @@ impl AppState {
             settings.policy.allows_client("remote"),
             settings.policy.allows_connect(),
         )?;
-        let connect = access_http::connect::Service::open(&dir)?;
+        let connect = access_http::connect::Service::open_with_secrets(&dir, &paths.secrets)?;
         let guest = guest_service::GuestService::open(&dir)?;
         if !settings.policy.allows_connect() {
             connect.clear_disabled_link()?;

@@ -4,6 +4,13 @@ use crate::{
     auth_service::{iso, now, storage::Storage},
     environment_http, AppState,
 };
+use crate::{
+    cloud_link::{
+        CLOUD_LINKED_USER_ID, CLOUD_LINK_KEY_PAIR, CLOUD_MINT_PUBLIC_KEY,
+        RELAY_ENVIRONMENT_CREDENTIAL_SECRET, RELAY_ISSUER_SECRET, RELAY_URL_SECRET,
+    },
+    managed_endpoint::read_secret_string,
+};
 use axum::{
     body::to_bytes,
     extract::{Request, State},
@@ -23,7 +30,12 @@ use ed25519_dalek::{
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Data {
@@ -61,12 +73,109 @@ impl Data {
         v
     }
 }
+/// A link as the relay knows it, and where it came from.
+struct Link {
+    config: Config,
+    /// From the reference's secret store, which `t3 connect` and the
+    /// TypeScript server write (`CloudLink.ts` `configureRelay`).
+    stored: bool,
+}
 pub(crate) struct Service {
     data: Storage<Data>,
+    /// The reference's `ServerSecretStore` directory.
+    secrets: Option<PathBuf>,
     latest: std::sync::Mutex<Option<Value>>,
     write: tokio::sync::Mutex<()>,
 }
 impl Service {
+    /// As `open`, also reading the reference's secret store in `secrets`.
+    pub(crate) fn open_with_secrets(dir: &Path, secrets: &Path) -> anyhow::Result<Self> {
+        let mut service = Self::open(dir)?;
+        service.secrets = Some(secrets.to_path_buf());
+        Ok(service)
+    }
+    fn secret(&self, name: &str) -> Option<String> {
+        let dir = self.secrets.as_deref()?;
+        read_secret_string(dir, name).filter(|s| !s.trim().is_empty())
+    }
+    /// The link the relay holds: the reference's secret store first, as its
+    /// health and mint handlers read it (`CloudLink.ts` `answerHealthRequest`),
+    /// then a link made through `/api/connect/relay-config`.
+    fn link(&self) -> Option<Link> {
+        if let (Some(mint), Some(user)) = (
+            self.secret(CLOUD_MINT_PUBLIC_KEY),
+            self.secret(CLOUD_LINKED_USER_ID),
+        ) {
+            let relay_url = self.secret(RELAY_URL_SECRET);
+            let issuer = self.secret(RELAY_ISSUER_SECRET);
+            if let Some(relay_url) = relay_url.clone().or_else(|| issuer.clone()) {
+                return Some(Link {
+                    config: Config {
+                        relay_url,
+                        relay_issuer: issuer,
+                        cloud_user_id: user,
+                        environment_credential: self
+                            .secret(RELAY_ENVIRONMENT_CREDENTIAL_SECRET)
+                            .unwrap_or_default(),
+                        cloud_mint_public_key: mint.replace("\\n", "\n"),
+                        endpoint_runtime: Value::Null,
+                    },
+                    stored: true,
+                });
+            }
+        }
+        self.data.read(|d| d.config.clone()).map(|config| Link {
+            config,
+            stored: false,
+        })
+    }
+    /// The environment key the relay registered at link time: the secret
+    /// store's (`getOrCreateEnvironmentKeyPairFromSecretStore`) when the link
+    /// is stored there, else this service's own.
+    fn signing_key(&self, stored: bool) -> Option<Ed25519KeyPair> {
+        if stored || self.data.read(|d| d.config.is_none()) {
+            if let Some(key) = self.stored_key() {
+                return Some(key);
+            }
+        }
+        self.key()
+    }
+    fn stored_key(&self) -> Option<Ed25519KeyPair> {
+        let private = self
+            .secret(CLOUD_LINK_KEY_PAIR)
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|pair| pair["privateKey"].as_str().map(str::to_owned))
+            .or_else(|| self.secret("cloud-link-ed25519-private-key"))?;
+        Ed25519KeyPair::from_pkcs8_pem(&private.replace("\\n", "\n")).ok()
+    }
+    /// `consumeCloudReplayGuards`: each name is created once; an existing one
+    /// is a replay. Ok(false) on a replay.
+    fn consume_stored_guards(&self, names: &[String], at: &str) -> std::io::Result<bool> {
+        let Some(dir) = self.secrets.as_deref() else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        std::fs::create_dir_all(dir)?;
+        let mut fresh = true;
+        for name in names {
+            let path = dir.join(format!("{name}.bin"));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    file.write_all(at.as_bytes())?
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => fresh = false,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(fresh)
+    }
     pub(crate) fn open(dir: &Path) -> anyhow::Result<Self> {
         let data = Storage::<Data>::open(&dir.join("cloud-link.json"))?;
         if data.read(|d| d.key.is_empty()) {
@@ -81,6 +190,7 @@ impl Service {
         }
         Ok(Self {
             data,
+            secrets: None,
             latest: std::sync::Mutex::default(),
             write: tokio::sync::Mutex::default(),
         })
@@ -102,8 +212,11 @@ impl Service {
         Ok(())
     }
     fn state(&self) -> Value {
-        self.data
-            .read(|d| d.public(self.latest.lock().unwrap().clone()))
+        let mut data = self.data.read(Data::clone);
+        if let Some(link) = self.link().filter(|l| l.stored) {
+            data.config = Some(link.config);
+        }
+        data.public(self.latest.lock().unwrap().clone())
     }
     fn key(&self) -> Option<Ed25519KeyPair> {
         self.data
@@ -421,7 +534,7 @@ async fn link_proof(state: &Arc<AppState>, input: &Value) -> Response {
         Some(origin) if kind != "t3_relay" => origin,
         _ => return err(StatusCode::BAD_REQUEST, "Invalid managed endpoint origin."),
     };
-    let key = match state.connect.key() {
+    let key = match state.connect.signing_key(false) {
         Some(k) => k,
         None => return internal(),
     };
@@ -461,7 +574,7 @@ async fn signed_request(state: &Arc<AppState>, input: &Value, health: bool) -> R
     };
     let service = &state.connect;
     let _guard = service.write.lock().await;
-    let Some(c) = service.data.read(|d| d.config.clone()) else {
+    let Some(Link { config: c, stored }) = service.link() else {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Cloud mint public key is not installed for this environment.",
@@ -526,7 +639,24 @@ async fn signed_request(state: &Arc<AppState>, input: &Value, health: bool) -> R
     {
         return invalid();
     }
-    if let Err(e) = service.data.update(|d| {
+    let replayed = || {
+        err(
+            StatusCode::CONFLICT,
+            &format!("Cloud {kind} request was already consumed."),
+        )
+    };
+    if stored {
+        // The reference's guards, so a replay is caught across a swap back.
+        let names = [
+            format!("cloud-{kind}-jti-{jti}"),
+            format!("cloud-{kind}-nonce-{nonce}"),
+        ];
+        match service.consume_stored_guards(&names, &iso(now())) {
+            Ok(true) => {}
+            Ok(false) => return replayed(),
+            Err(_) => return internal(),
+        }
+    } else if let Err(e) = service.data.update(|d| {
         d.replays.retain(|_, t| *t > at);
         let keys = [format!("{kind}.nonce.{nonce}"), format!("{kind}.jti.{jti}")];
         if keys.iter().any(|k| d.replays.contains_key(k)) {
@@ -538,15 +668,12 @@ async fn signed_request(state: &Arc<AppState>, input: &Value, health: bool) -> R
         Ok(())
     }) {
         return if e == "replay" {
-            err(
-                StatusCode::CONFLICT,
-                &format!("Cloud {kind} request was already consumed."),
-            )
+            replayed()
         } else {
             internal()
         };
     }
-    let key = match service.key() {
+    let key = match service.signing_key(stored) {
         Some(k) => k,
         None => return internal(),
     };
@@ -587,4 +714,121 @@ async fn signed_request(state: &Arc<AppState>, input: &Value, health: bool) -> R
         json!({"iss":aud,"aud":c.issuer(),"sub":id,"jti":crate::platform::uuid_v4(),"iat":at,"exp":at+300,"environmentId":id,"requestNonce":nonce,"status":"online","descriptor":descriptor,"checkedAt":checked}),
     );
     (SECRET_HEADERS,Json(json!({"environmentId":id,"status":"online","descriptor":descriptor,"checkedAt":checked,"proof":jwt}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use ed25519_dalek::pkcs8::{spki::der::pem::LineEnding, EncodePublicKey};
+    use tower::ServiceExt;
+
+    fn jwt(key: &Ed25519KeyPair, typ: &str, claims: Value) -> String {
+        sign(key, typ, claims)
+    }
+
+    /// A home linked by the TypeScript server or `t3 connect` keeps its link
+    /// only in the secret store. Health and mint must answer from it, signed
+    /// with the environment key the relay registered there.
+    #[tokio::test]
+    async fn health_and_mint_answer_from_the_reference_secret_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), vec![]).await.unwrap();
+        let secrets = state.paths.secrets.clone();
+        let cloud = Ed25519KeyPair::generate(&mut crate::platform::rng());
+        let environment = Ed25519KeyPair::generate(&mut crate::platform::rng());
+        let write = |name: &str, value: &str| {
+            crate::managed_endpoint::write_secret(&secrets, name, value.as_bytes()).unwrap()
+        };
+        let cloud_public = cloud
+            .verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        write(CLOUD_MINT_PUBLIC_KEY, &cloud_public);
+        write(CLOUD_LINKED_USER_ID, "user-1");
+        write(RELAY_URL_SECRET, "https://relay.example/");
+        write(RELAY_ISSUER_SECRET, "https://relay.example");
+        let private = environment.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let public = environment
+            .verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        write(
+            CLOUD_LINK_KEY_PAIR,
+            &json!({"privateKey": private.as_str(), "publicKey": public}).to_string(),
+        );
+        // Ferrum's own link file stays unlinked, as on a swapped home.
+        assert!(state.connect.data.read(|d| d.config.is_none()));
+
+        let id = state.environment_id.clone();
+        let now = now() / 1000;
+        let claims = |nonce: &str, scope: &str| {
+            json!({"iss":"https://relay.example","aud":format!("t3-env:{id}"),"sub":"user-1",
+                "jti":format!("jti-{nonce}"),"iat":now,"exp":now+90,"environmentId":id,
+                "scope":[scope],"nonce":nonce})
+        };
+        let app = routes().with_state(state.clone());
+        let call = |path: &'static str, proof: String| {
+            app.clone().oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "proof": proof }).to_string()))
+                    .unwrap(),
+            )
+        };
+        let verify = DecodingKey::from_ed_pem(public.as_bytes()).unwrap();
+        let answer = |body: Value, typ: &str| {
+            let proof = body["proof"].as_str().unwrap().to_owned();
+            assert_eq!(decode_header(&proof).unwrap().typ.as_deref(), Some(typ));
+            let mut v = Validation::new(Algorithm::EdDSA);
+            v.set_audience(&["https://relay.example"]);
+            decode::<Value>(&proof, &verify, &v).unwrap().claims
+        };
+
+        let health = jwt(
+            &cloud,
+            "t3-cloud-health+jwt",
+            claims("n1", "environment:status"),
+        );
+        let response = call("/api/t3-connect/health", health.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        let signed = answer(body, "t3-env-health+jwt");
+        assert_eq!(signed["requestNonce"], "n1");
+        assert!(secrets.join("cloud-health-nonce-n1.bin").exists());
+        assert!(secrets.join("cloud-health-jti-jti-n1.bin").exists());
+        // The same proof again is a replay.
+        let again = call("/api/t3-connect/health", health).await.unwrap();
+        assert_eq!(again.status(), 409);
+
+        let mut mint_claims = claims("n2", "environment:connect");
+        mint_claims["clientProofKeyThumbprint"] = json!("thumb");
+        mint_claims["cnf"] = json!({"jkt":"thumb"});
+        let mint = jwt(&cloud, "t3-cloud-mint+jwt", mint_claims);
+        let response = call("/api/t3-connect/mint-credential", mint).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert!(body["credential"].as_str().is_some_and(|c| !c.is_empty()));
+        assert_eq!(answer(body, "t3-env-mint+jwt")["requestNonce"], "n2");
+
+        // A proof from another key is still refused.
+        let stranger = Ed25519KeyPair::generate(&mut crate::platform::rng());
+        let forged = jwt(
+            &stranger,
+            "t3-cloud-health+jwt",
+            claims("n3", "environment:status"),
+        );
+        let response = call("/api/t3-connect/health", forged).await.unwrap();
+        assert_eq!(response.status(), 401);
+
+        // link-state reports the stored link.
+        assert_eq!(state.connect.state()["linked"], true);
+        assert_eq!(state.connect.state()["cloudUserId"], "user-1");
+    }
 }
