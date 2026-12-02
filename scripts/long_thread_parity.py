@@ -76,9 +76,36 @@ def server_env(temporary, name):
             "FAKE_PROVIDER_SCENARIO": str(FIXTURES / "codex_long_turns.json")}
 
 
-def start(stack, command, home, env):
+def start(stack, command, home, env, stop_timeout=5):
     return managed_server(stack, shlex.split(command), home, secrets.token_urlsafe(32), secrets.token_bytes(32),
-                          env=env)
+                          env=env, stop_timeout=stop_timeout)
+
+
+def settle(url, cookie):
+    """Waits until neither thread has a checkpoint still being captured: a turn's checkpoint is
+    written after the run settles."""
+    deadline = time.monotonic() + 60
+    for thread in (THREAD, WORK_THREAD):
+        while True:
+            checkpoints = rpc(url, cookie, "orchestration.getThreadProjection", {"threadId": thread}).get(
+                "checkpoints", [])
+            if not any(checkpoint.get("status") in ("pending", "capturing") for checkpoint in checkpoints):
+                break
+            assert time.monotonic() < deadline, f"{thread}'s checkpoints did not settle"
+            time.sleep(0.3)
+
+
+def assert_stopped_cleanly(database):
+    """The reference stopped its provider sessions as it shut down. One it was killed before
+    stopping would be stopped by whichever server starts next, at that server's own start time,
+    and that write moves the thread's updatedAt: the two servers would then differ by when each
+    started, not by what they read."""
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    open_sessions = connection.execute(
+        "SELECT provider_session_id, status FROM orchestration_v2_projection_provider_sessions "
+        "WHERE status NOT IN ('stopped', 'error')").fetchall()
+    connection.close()
+    assert not open_sessions, f"the reference did not stop its provider sessions: {open_sessions}"
 
 
 def run_turns(url, cookie, thread, instance, turns):
@@ -256,8 +283,11 @@ def main():
         reference_home, rust_home = temporary / "reference-home", temporary / "rust-home"
         reference_env, rust_env = server_env(temporary, "reference"), server_env(temporary, "rust")
         with ExitStack() as stack:
-            url, cookie = start(stack, args.original_command, reference_home, reference_env)
+            # A graceful stop, however slow a loaded runner makes it: see assert_stopped_cleanly.
+            url, cookie = start(stack, args.original_command, reference_home, reference_env, stop_timeout=60)
             seed(url, cookie, temporary / "workspace", args.turns)
+            settle(url, cookie)
+        assert_stopped_cleanly(reference_home / "userdata/statev2.sqlite")
         # The reference's rows, for the Rust server's home.
         (rust_home / "userdata").mkdir(parents=True)
         source = sqlite3.connect(reference_home / "userdata/statev2.sqlite")

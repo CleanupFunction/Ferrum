@@ -666,13 +666,38 @@ impl Store {
                 }
             }
         }
+        // A restart's reconciliation and a detached session write events only when they change
+        // the thread (a session stopped, a turn cut off): then they move its updatedAt too.
+        let unchanged = matches!(
+            record.event,
+            Event::ProviderRuntimeReconciled { .. } | Event::ProviderSessionDetached { .. }
+        )
+        .then(|| {
+            let id = record.event.thread_id()?;
+            Some((
+                id.to_owned(),
+                self.threads.get(id)?.computed_full_projection(),
+            ))
+        })
+        .flatten();
         self.apply_at(&record.event, record.at);
+        if let Some((id, before)) = unchanged {
+            if let Some(thread) = self.threads.get_mut(&id) {
+                if thread.computed_full_projection() != before {
+                    if !thread.row.is_object() {
+                        thread.row = serde_json::json!({});
+                    }
+                    thread.row["updatedAt"] =
+                        serde_json::json!(crate::thread_projection::iso(record.at));
+                }
+            }
+        }
         // Every event the reference writes on a thread moves its updatedAt to
         // when it was committed (`applyToProjection`): the records that
         // always change the thread's projection. A patch sets the row's
         // updatedAt itself when it changes it; provider output is not in the
-        // projection; a command receipt, a detached session or a restart's
-        // reconciliation may write no event at all.
+        // projection; a command receipt may write no event at all, and a detached
+        // session or a restart's reconciliation is handled above.
         if matches!(
             record.event,
             Event::MessageAdded { .. }

@@ -986,6 +986,12 @@ mod tests {
         let projection = store.threads["thread:a"].projection();
         assert_eq!(projection["runs"][0]["status"], "completed");
         assert_eq!(projection["providerSessions"][0]["status"], "stopped");
+        // Stopping the session is a thread event: it moves the thread's updatedAt, as the
+        // reference's touch does for every event but the thread's own settings.
+        assert_eq!(
+            projection["thread"]["updatedAt"],
+            crate::thread_projection::iso(20)
+        );
         assert!(continuations(&store, &json!({}), "2026-01-01T00:00:00Z").is_empty());
         // Nothing is left to reconcile the next time.
         assert!(reconcile(&store, "startup", 30, "2026-01-01T00:00:00Z", &json!({})).is_empty());
