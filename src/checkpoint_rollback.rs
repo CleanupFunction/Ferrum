@@ -106,6 +106,35 @@ fn opencode_boundary(thread: &crate::Thread, target: u64, native_thread: &str) -
         })
 }
 
+/// The native refs of the turns after the target on the thread's current native session, in
+/// order (OpenCode 2's `boundaryAfter` reads them): `None` for a turn without one.
+fn later_turn_refs(
+    thread: &crate::Thread,
+    target: u64,
+    native_thread: &str,
+) -> Vec<Option<String>> {
+    thread
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index as u64 + 1 > target)
+        .filter_map(|(_, run)| thread.provider.runs.get(&run.id))
+        .filter(|record| {
+            record
+                .native_thread_id
+                .as_deref()
+                .is_none_or(|id| id == native_thread)
+        })
+        .map(|record| {
+            record
+                .native_turn_ref
+                .as_ref()
+                .and_then(|reference| reference["nativeId"].as_str())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 /// The native ref of the target run's provider turn: the conversation's head after the rewind.
 fn target_turn_ref(thread: &crate::Thread, target: u64) -> Option<String> {
     let run = thread
@@ -169,6 +198,7 @@ async fn rewind_provider(
                     boundary: opencode_boundary(thread, effect.target, &native),
                     thread_start: effect.target == 0,
                     target_ref: target_turn_ref(thread, effect.target),
+                    later: later_turn_refs(thread, effect.target, &native),
                 }
             }
             _ => return Ok(crate::workspace::ProviderRewound::default()),

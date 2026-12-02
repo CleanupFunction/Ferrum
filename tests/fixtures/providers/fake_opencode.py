@@ -25,7 +25,7 @@ one repeating, and an event {"sleep": seconds} pauses the stream. Text
 is kept in FAKE_PROVIDER_LOG.fake-opencode-state, so an `opencode serve` started again after a
 server restart continues each sequence. With "serve": {"conversations": true}, the fake keeps each
 session's prompts and answers `GET /session/<id>/message`, `POST /session/<id>/fork`, and `GET`
-and `PATCH` on a fork from them (see `conversation_route`). A route with "status": 204 answers with no
+and `PATCH` on a fork from them (OpenCode 2: its messages and `revert/stage` and `revert/commit`) (see `conversation_route`). A route with "status": 204 answers with no
 body. Every launch appends its arguments to
 FAKE_PROVIDER_LOG.args (with the port replaced by PORT), and every request
 `METHOD /path` to one of OpenCode's routes (plus " basic" when it carries
@@ -143,6 +143,8 @@ def conversation_route(method, path, raw):
     `GET` and `PATCH` on a fork answer it."""
     if not serve.get("conversations"):
         return None
+    if path.startswith("/api/session/"):
+        return conversation_route_v2(method, path, raw)
     match = re.match(r"^/session/([^/]+)(/[a-z_]+)?$", path)
     if not match:
         return None
@@ -171,6 +173,39 @@ def conversation_route(method, path, raw):
         return {"body": session_record(fork)}
     if method in ("GET", "PATCH") and rest == "" and session in forks:
         return {"body": session_record(session)}
+    return None
+
+
+staged_reverts = {}
+
+
+def conversation_route_v2(method, path, raw):
+    """OpenCode 2's: `POST .../prompt` is recorded by its `id` (and answered from the routes),
+    `GET .../message` lists the prompts as user messages (one page), and `POST .../revert/stage`
+    then `POST .../revert/commit` cut the session before the staged message."""
+    match = re.match(r"^/api/session/([^/]+)(/[a-z_/]+)?$", path)
+    if not match:
+        return None
+    session, rest = match.group(1), match.group(2) or ""
+    try:
+        body = json.loads(raw) if raw else {}
+    except ValueError:
+        body = {}
+    if method == "POST" and rest == "/prompt" and isinstance(body, dict):
+        conversations.setdefault(session, []).append(body.get("id"))
+        return None
+    if method == "GET" and rest == "/message":
+        return {"body": {"data": [{"id": prompt, "type": "user", "text": "prompt", "time": {"created": 0}}
+                                  for prompt in conversations.get(session, [])], "cursor": {}}}
+    if method == "POST" and rest == "/revert/stage" and isinstance(body, dict):
+        staged_reverts[session] = body.get("messageID")
+        return {"body": {"data": {"messageID": body.get("messageID")}}}
+    if method == "POST" and rest == "/revert/commit":
+        prompts = conversations.get(session, [])
+        staged = staged_reverts.pop(session, None)
+        if staged in prompts:
+            conversations[session] = prompts[:prompts.index(staged)]
+        return {"status": 204}
     return None
 
 

@@ -56,6 +56,9 @@ pub struct ProviderRewind {
     pub thread_start: bool,
     /// The target turn's native ref, which the conversation's head becomes (OpenCode 1.x).
     pub target_ref: Option<String>,
+    /// The native refs of the native thread's turns after the target, in order (OpenCode 2's
+    /// `boundaryAfter`): `None` for a turn without one.
+    pub later: Vec<Option<String>>,
 }
 
 /// What a provider rollback left (`rollbackThread`'s snapshot).
