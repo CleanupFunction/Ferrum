@@ -542,6 +542,13 @@ impl ProviderState {
                 record.turn_started = true;
                 if native_turn_ref.is_some() {
                     record.native_turn_ref = native_turn_ref.clone();
+                    // A later Claude turn's own message moves the conversation past a
+                    // rollback's head.
+                    if record.driver == provider::CLAUDE_AGENT {
+                        if let Some(thread) = self.thread.as_mut() {
+                            thread.conversation_head = None;
+                        }
+                    }
                 }
                 if let (Some(head), Some(thread)) = (conversation_head, self.thread.as_mut()) {
                     thread.conversation_head = Some(head.clone());
@@ -1080,6 +1087,15 @@ pub(crate) fn provider_turn(
         turn_ordinal: Some(state.provider_turns() as u64 + 1),
         recovery_prompt: None,
         fork_session: None,
+        // A Claude conversation a rollback cut goes on from its head.
+        resume_at: (driver == provider::CLAUDE_AGENT)
+            .then(|| {
+                state
+                    .thread
+                    .as_ref()
+                    .and_then(|thread| thread.conversation_head.clone())
+            })
+            .flatten(),
         inject_items: None,
         recovery_inject_items: None,
         injected_prompt: None,

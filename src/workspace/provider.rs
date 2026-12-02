@@ -164,6 +164,11 @@ pub struct ProviderTurn {
     /// control plane that predates it sees the same wire bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_session: Option<String>,
+    /// Claude: the message the resumed conversation goes on from, after a rollback cut it
+    /// there (`resumeSessionAt`). Optional and omitted when unset, so an agentd or control
+    /// plane that predates it sees the same wire bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<String>,
     /// The context handoff's history as native history items, which Codex
     /// takes with `thread/inject_items` before the prompt instead of inline
     /// (the reference's injectHistory); [`ProviderTurn::recovery_inject_items`]

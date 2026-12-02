@@ -201,6 +201,16 @@ async fn rewind_provider(
                     later: later_turn_refs(thread, effect.target, &native),
                 }
             }
+            // Claude: from a turn on (the thread's start, a new session, is not ported yet).
+            crate::workspace::provider::CLAUDE_AGENT
+                if effect.target > 0 && runs_to_roll_back(thread, effect.target) =>
+            {
+                crate::workspace::ProviderRewind {
+                    turns: 1,
+                    target_ref: target_turn_ref(thread, effect.target),
+                    ..Default::default()
+                }
+            }
             _ => return Ok(crate::workspace::ProviderRewound::default()),
         };
         let env_remove = if state.settings.policy.summary().is_some() {
