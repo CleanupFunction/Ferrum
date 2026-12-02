@@ -855,8 +855,13 @@ impl Thread {
                     .as_ref()
                     .and_then(|thread| thread.conversation_head.as_deref())
                     .map_or(Value::Null, |head| {
-                        // OpenCode's head is the turn's user message (weak).
-                        let strength = if driver == provider::OPENCODE { "weak" } else { "strong" };
+                        // OpenCode's head is the turn's user message, Claude's the message a
+                        // rollback resumes at (both weak).
+                        let strength = if driver == provider::OPENCODE || driver == provider::CLAUDE_AGENT {
+                            "weak"
+                        } else {
+                            "strong"
+                        };
                         native_ref(&driver, head, strength)
                     }),
                 "status": self.held_open_status(&driver, status),

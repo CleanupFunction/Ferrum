@@ -277,6 +277,9 @@ struct Attempt<'a> {
     stream_usage: Option<StreamUsage>,
     /// Models of the turn's root assistant messages, in order.
     root_models: Vec<String>,
+    /// The `uuid` of the turn's last root assistant message: where a rollback to this turn
+    /// resumes the conversation (`resumeSessionAt`).
+    last_root_assistant: Option<String>,
     /// Whether the turn started (Claude Code's `init`).
     turn_started: bool,
     /// The turn's `result` message, once it came.
@@ -362,6 +365,10 @@ impl<'a> Attempt<'a> {
         for dir in &provider.extra_dirs {
             args.push(format!("--add-dir={dir}"));
         }
+        // A rolled-back conversation goes on from the target turn's last message.
+        if let (Some(_), Some(at)) = (resume, provider.resume_at.as_deref()) {
+            args.push(format!("--resume-session-at={at}"));
+        }
         let mut session = resume.map(str::to_owned);
         let mut new_session = None;
         if resume.is_none() || fork {
@@ -422,13 +429,15 @@ impl<'a> Attempt<'a> {
             "mcp": provider.mcp.as_ref().map(|mcp| (&mcp.url, &mcp.authorization)),
         })
         .to_string();
-        let (running, switched_from) = match resume.filter(|_| !fork) {
-            Some(id) => match sessions.take(id, &launch, &selection).await {
-                Some((cli, from)) => (Some(cli), from),
+        // A held CLI still has the turns a rollback dropped: never reused then.
+        let (running, switched_from) =
+            match resume.filter(|_| !fork && provider.resume_at.is_none()) {
+                Some(id) => match sessions.take(id, &launch, &selection).await {
+                    Some((cli, from)) => (Some(cli), from),
+                    None => (None, None),
+                },
                 None => (None, None),
-            },
-            None => (None, None),
-        };
+            };
         let reused = running.is_some();
         if let (Some(flag), Some(id)) = (&new_session, &session) {
             // A new session's id goes after the flags it shares with a
@@ -575,6 +584,7 @@ impl<'a> Attempt<'a> {
             context_window: provider.context_window,
             stream_usage: None,
             root_models: Vec::new(),
+            last_root_assistant: None,
             turn_started: false,
             result: None,
             steers: HashMap::new(),
@@ -1140,7 +1150,12 @@ impl<'a> Attempt<'a> {
                 self.report_delivery();
             }
             "stream_event" if !nested => self.stream_event(&message["event"]),
-            "assistant" if !nested => self.assistant(&message["message"]),
+            "assistant" if !nested => {
+                if let Some(uuid) = message["uuid"].as_str() {
+                    self.last_root_assistant = Some(uuid.to_owned());
+                }
+                self.assistant(&message["message"])
+            }
             "user" if !nested => self.tool_results(&message),
             "control_request" => self.answer(&message).await,
             "control_cancel_request" => self.withdraw(&message["request_id"]),
@@ -1744,6 +1759,22 @@ impl<'a> Attempt<'a> {
 
     fn result(&mut self, message: &Value) -> Outcome {
         self.result = Some(message.clone());
+        // The turn's cursor (`nativeTurnRef`): its last root assistant message.
+        if let Some(uuid) = self.last_root_assistant.clone() {
+            self.sink.send(ProviderEvent::ProviderTurn {
+                native_turn_id: None,
+                native_turn_ref: Some(serde_json::json!({
+                    "driver": crate::workspace::provider::CLAUDE_AGENT,
+                    "nativeId": uuid,
+                    "strength": "strong",
+                })),
+                conversation_head: None,
+                status: TurnStatus::Running,
+                model: None,
+                session: None,
+                history_injected: false,
+            });
+        }
         let errors: Vec<&str> = message["errors"]
             .as_array()
             .into_iter()

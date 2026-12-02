@@ -248,6 +248,17 @@ pub(crate) async fn rollback(
             )
             .await
         }
+        // Claude: nothing is sent; the held CLI (which still has the dropped turns) closes, and
+        // the next turn resumes at the target turn's last message (the head).
+        crate::workspace::provider::CLAUDE_AGENT => {
+            if let Some(session) = provider.resume.as_deref().filter(|id| !id.is_empty()) {
+                processes.claude.close(session);
+            }
+            Ok(crate::workspace::ProviderRewound {
+                native_thread: None,
+                head: Some(rewind.target_ref),
+            })
+        }
         driver => Err(format!(
             "Rolling back a {driver} conversation is not supported yet."
         )),
