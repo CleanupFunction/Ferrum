@@ -1494,6 +1494,9 @@ impl Thread {
         if omitted {
             item["turnItemsOmitLocalVisible"] = json!(true);
         }
+        if options["acceptCompactIds"] == true {
+            crate::compact_ids::with_id_table(&mut item, Some("projection"));
+        }
         item
     }
 

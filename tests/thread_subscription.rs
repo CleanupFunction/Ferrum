@@ -330,9 +330,9 @@ async fn a_thread_with_a_turn_decodes_with_the_reference_schemas() {
     let values = first["values"].as_array().unwrap();
     assert_eq!(values.len(), 2);
     assert_eq!(values[1], json!({"kind":"synchronized"}));
-    let snapshot = &values[0];
+    let mut snapshot = values[0].clone();
     assert_eq!(
-        keys(snapshot),
+        keys(&snapshot),
         set(&[
             "kind",
             "snapshotSequence",
@@ -340,9 +340,13 @@ async fn a_thread_with_a_turn_decodes_with_the_reference_schemas() {
             "hasMoreHistory",
             "latestLocalTurnOrdinal",
             "turnItemsOmitLocalVisible",
-            "projection"
+            "projection",
+            "ids"
         ])
     );
+    // Compact ids (`acceptCompactIds`), expanded as the client's `withRecordIdTable` does.
+    expand_ids(&mut snapshot);
+    let snapshot = &snapshot;
     assert_eq!(snapshot["historyCursor"], Value::Null);
     assert_eq!(snapshot["hasMoreHistory"], false);
     assert_eq!(snapshot["latestLocalTurnOrdinal"], 1_000_002);
@@ -623,4 +627,46 @@ async fn projects_carry_their_repository_identity() {
     );
     server.stop().await;
     api_task.abort();
+}
+
+/// `expandRecordIds` over a snapshot's projection: each record's `id`, `*Id` and `*Ids` values,
+/// and its `item`'s, from indexes into the snapshot's `ids` table.
+fn expand_ids(snapshot: &mut Value) {
+    let ids = snapshot
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("ids")
+        .expect("an ids table");
+    fn record(fields: &mut serde_json::Map<String, Value>, ids: &Value) {
+        for (key, value) in fields.iter_mut() {
+            if key == "id" || key.ends_with("Id") {
+                if let Some(index) = value.as_u64() {
+                    *value = ids[index as usize].clone();
+                }
+            } else if key.ends_with("Ids") {
+                for entry in value.as_array_mut().into_iter().flatten() {
+                    if let Some(index) = entry.as_u64() {
+                        *entry = ids[index as usize].clone();
+                    }
+                }
+            } else if key == "item" {
+                if let Some(item) = value.as_object_mut() {
+                    record(item, ids);
+                }
+            }
+        }
+    }
+    for value in snapshot["projection"].as_object_mut().unwrap().values_mut() {
+        match value {
+            Value::Array(records) => {
+                for entry in records.iter_mut() {
+                    if let Some(entry) = entry.as_object_mut() {
+                        record(entry, &ids);
+                    }
+                }
+            }
+            Value::Object(entry) => record(entry, &ids),
+            _ => {}
+        }
+    }
 }

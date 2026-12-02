@@ -50,10 +50,7 @@ PROJECT = "project:long-thread"
 SUBSCRIBE_OPTIONS = ("acceptDeferredWork", "acceptCompactTurnItems", "acceptDedupedBodies", "acceptCompactIds")
 BOUNDED_QUERY = ("deferWork", "compactTurnItems", "dedupeBodies", "compactIds")
 # Differences this suite knows of, by check name part: each must still differ (strict).
-XFAIL = {
-    "acceptCompactIds": "Rust does not compact ids (`acceptCompactIds`): its snapshot names every id in full",
-    "compactIds": "Rust does not compact ids (`compactIds`): its snapshot names every id in full",
-}
+XFAIL = {}
 ACTIVE = {"queued", "preparing", "starting", "running", "waiting"}
 
 

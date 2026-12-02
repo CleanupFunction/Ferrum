@@ -1040,6 +1040,8 @@
       "existingCoverage": [
         "attachment_flows_parity.py",
         "attachment_tools_parity.py",
+        "checkpoint_rewind_parity.py",
+        "checkpoint_rollback_parity.py",
         "ci_rerun_parity.py",
         "client_initial_sync_parity.py",
         "client_thread_parity.py",
@@ -1048,6 +1050,7 @@
         "forge_write_parity.py",
         "html_render_parity.py",
         "link_request_parity.py",
+        "long_thread_parity.py",
         "managed_policy_parity.py",
         "mcp_parity.py",
         "orchestration_parity.py",
@@ -1061,6 +1064,7 @@
         "secret_request_parity.py",
         "shared_store_parity.py",
         "storage_cleanup_parity.py",
+        "swap_back_kill_parity.py",
         "thread_activity_parity.py",
         "thread_blocked_wait_parity.py",
         "thread_launch_parity.py",
@@ -1156,6 +1160,7 @@
       "auth": "session (orchestration:read)",
       "usage": "client",
       "existingCoverage": [
+        "checkpoint_scopes_parity.py",
         "orchestration_parity.py"
       ],
       "validationOnly": false,
@@ -1281,15 +1286,21 @@
       "existingCoverage": [
         "attachment_flows_parity.py",
         "attachment_tools_parity.py",
+        "checkpoint_rewind_parity.py",
+        "checkpoint_rollback_parity.py",
+        "checkpoint_scopes_parity.py",
         "ci_rerun_parity.py",
         "client_thread_parity.py",
         "forge_write_parity.py",
         "link_request_parity.py",
+        "long_thread_parity.py",
         "orchestration_parity.py",
         "peer_link_history_parity.py",
         "run_output_parity.py",
         "shared_store_parity.py",
-        "thread_queue_parity.py"
+        "thread_history_parity.py",
+        "thread_queue_parity.py",
+        "worktree_launch_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -1342,6 +1353,7 @@
       "auth": "session (orchestration:read)",
       "usage": "client",
       "existingCoverage": [
+        "checkpoint_scopes_parity.py",
         "orchestration_parity.py"
       ],
       "validationOnly": false,
@@ -1443,7 +1455,11 @@
       "usage": "client",
       "existingCoverage": [
         "attachment_flows_parity.py",
-        "project_clone_parity.py"
+        "checkpoint_rewind_parity.py",
+        "checkpoint_rollback_parity.py",
+        "checkpoint_scopes_parity.py",
+        "project_clone_parity.py",
+        "worktree_launch_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -1645,8 +1661,10 @@
       "auth": "session (orchestration:read)",
       "usage": "client",
       "existingCoverage": [
+        "checkpoint_scopes_parity.py",
         "client_initial_sync_parity.py",
         "client_thread_parity.py",
+        "long_thread_parity.py",
         "thread_history_parity.py"
       ],
       "validationOnly": false,
@@ -5789,7 +5807,8 @@
       "auth": "session (source-control:write)",
       "usage": "client",
       "existingCoverage": [
-        "git_workflow_parity.py"
+        "git_workflow_parity.py",
+        "worktree_launch_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -6051,8 +6070,10 @@
       "stream": false,
       "auth": "session (source-control:write)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "worktree_launch_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -6116,8 +6137,10 @@
       "stream": false,
       "auth": "session (filesystem:read)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "workspace_folders_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -6136,8 +6159,10 @@
       "stream": false,
       "auth": "session (filesystem:read)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "workspace_folders_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -6156,8 +6181,10 @@
       "stream": false,
       "auth": "session (filesystem:read)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "worktree_launch_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },
@@ -6747,6 +6774,7 @@
       "auth": "session (cookie/bearer/DPoP)",
       "usage": "server-only/unused",
       "existingCoverage": [
+        "long_thread_parity.py",
         "orchestration_parity.py",
         "provider-parity.json",
         "thread_history_parity.py"
@@ -6771,6 +6799,7 @@
       "auth": "session (cookie/bearer/DPoP)",
       "usage": "client",
       "existingCoverage": [
+        "long_thread_parity.py",
         "orchestration_parity.py",
         "provider-parity.json",
         "thread_history_parity.py"
@@ -6798,6 +6827,7 @@
       "auth": "session (cookie/bearer/DPoP)",
       "usage": "client",
       "existingCoverage": [
+        "long_thread_parity.py",
         "orchestration_parity.py",
         "provider-parity.json",
         "thread_history_parity.py"
@@ -6824,6 +6854,7 @@
       "auth": "session (cookie/bearer/DPoP)",
       "usage": "client",
       "existingCoverage": [
+        "long_thread_parity.py",
         "orchestration_parity.py",
         "provider-parity.json",
         "thread_history_parity.py"
@@ -6852,11 +6883,15 @@
         "bitbucket_pull_request_parity.py",
         "bitbucket_pull_requests_parity.py",
         "bitbucket_settings_parity.py",
+        "checkpoint_rewind_parity.py",
+        "checkpoint_rollback_parity.py",
+        "checkpoint_scopes_parity.py",
         "client_initial_sync_parity.py",
         "client_thread_parity.py",
         "cors_parity.py",
         "github_provider_parity.py",
         "linear_provider_parity.py",
+        "long_thread_parity.py",
         "mcp_parity.py",
         "peer_forwarding_parity.py",
         "peer_link_history_parity.py",
@@ -6864,7 +6899,8 @@
         "project_clone_parity.py",
         "project_favicon_parity.py",
         "provider-parity.json",
-        "shared_store_parity.py"
+        "shared_store_parity.py",
+        "worktree_launch_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -6892,16 +6928,21 @@
         "bitbucket_pull_request_parity.py",
         "bitbucket_pull_requests_parity.py",
         "bitbucket_settings_parity.py",
+        "checkpoint_rewind_parity.py",
+        "checkpoint_rollback_parity.py",
+        "checkpoint_scopes_parity.py",
         "client_initial_sync_parity.py",
         "client_thread_parity.py",
         "github_provider_parity.py",
         "linear_provider_parity.py",
+        "long_thread_parity.py",
         "mcp_parity.py",
         "peer_forwarding_parity.py",
         "peer_link_history_parity.py",
         "peer_link_routes_parity.py",
         "project_favicon_parity.py",
-        "shared_store_parity.py"
+        "shared_store_parity.py",
+        "worktree_launch_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -7505,6 +7546,7 @@
         "bitbucket_pull_request_parity.py",
         "bitbucket_pull_requests_parity.py",
         "bitbucket_settings_parity.py",
+        "checkpoint_scopes_parity.py",
         "client_initial_sync_parity.py",
         "client_sessions_parity.py",
         "config_parity.py",
@@ -7514,6 +7556,7 @@
         "linear_provider_parity.py",
         "link_request_parity.py",
         "login_shell_refresh_parity.py",
+        "long_thread_parity.py",
         "managed_policy_parity.py",
         "orchestration_parity.py",
         "parity-fixtures.json",

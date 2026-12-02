@@ -19,8 +19,9 @@ The snapshots are compared again from a server started anew on each home, which 
 back from the database.
 
 The answers are compared by row (item id, position and type), by decoded cursor with the snapshot
-sequence masked, and by the ids of each kind of record the snapshot keeps. The client's compact
-id encoding (`compactIds`) is not asked for, because Rust does not compact ids.
+sequence masked, and by the ids of each kind of record the snapshot keeps. The older pages are
+read again in the client's compact id form (`compactIds=1`) and compared by their `ids` tables
+and the indexes their rows hold.
 
 All data is fake. Nothing may leave loopback: every server runs behind the harness's loopback
 proxy, which forwards nothing (parity_harness.assert_nothing_escaped).
@@ -148,6 +149,20 @@ def run(command, home):
             status, page = owner_get(url, cookie, "history", {"cursor": next_cursor, "deferWork": "1"})
             record[f"/history page {number}"] = page_summary(status, page)
             assert status == 200, (status, page)
+            next_cursor = page["nextCursor"]
+            assert number < 10, "paging did not end"
+        # The same pages in the compact id form the client asks for (`compactIds=1`): each id an
+        # index into the page's `ids` table.
+        next_cursor, number = first, 0
+        while next_cursor is not None:
+            number += 1
+            status, page = owner_get(url, cookie, "history",
+                                     {"cursor": next_cursor, "deferWork": "1", "compactIds": "1"})
+            assert status == 200, (status, page)
+            record[f"/history page {number} (compact ids)"] = {
+                "ids": page.get("ids"),
+                "items": [[row.get("sourceThreadId"), row.get("sourceItemId"), row["item"].get("id"),
+                           row["item"].get("runId"), row["item"].get("type")] for row in page["items"]]}
             next_cursor = page["nextCursor"]
             assert number < 10, "paging did not end"
         # A jump to an older entry: the conversation first, then the whole page.

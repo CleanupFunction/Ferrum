@@ -139,7 +139,12 @@ pub(super) async fn thread_snapshot(
             conversation_only: query.get("view").is_some_and(|view| view == "conversation"),
         };
         return match crate::thread_history::history_page(rows, subagents, &id, cursor, sequence, options) {
-            Some(page) => Json(page).into_response(),
+            Some(mut page) => {
+                if query.get("compactIds").is_some_and(|v| v == "1") {
+                    crate::compact_ids::with_id_table(&mut page, None);
+                }
+                Json(page).into_response()
+            }
             None => (StatusCode::BAD_REQUEST,Json(json!({"_tag":"EnvironmentRequestInvalidError","code":"invalid_request","reason":"invalid_history_cursor","traceId":crate::trace_id(&h)}))).into_response(),
         };
     }
@@ -150,7 +155,8 @@ pub(super) async fn thread_snapshot(
             sequence,
             &json!({"acceptBoundedSnapshot": true,
                 "acceptCompactTurnItems": flag("compactTurnItems"),
-                "acceptDedupedBodies": flag("dedupeBodies")}),
+                "acceptDedupedBodies": flag("dedupeBodies"),
+                "acceptCompactIds": flag("compactIds")}),
         );
         out.as_object_mut().expect("snapshot").shift_remove("kind");
         return Json(out).into_response();
