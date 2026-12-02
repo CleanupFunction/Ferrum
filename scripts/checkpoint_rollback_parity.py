@@ -109,7 +109,11 @@ def files(folder):
         relative = path.relative_to(folder)
         if ".git" in relative.parts or not path.is_file():
             continue
-        out[str(relative)] = path.read_text()
+        # A restore under way may remove a file between the listing and the read.
+        try:
+            out[str(relative)] = path.read_text()
+        except FileNotFoundError:
+            continue
     return out
 
 

@@ -76,8 +76,16 @@ def settled_with(count):
 
 
 def files(folder):
-    return {str(path.relative_to(folder)): path.read_text() for path in sorted(Path(folder).rglob("*"))
-            if path.is_file() and ".git" not in path.relative_to(folder).parts}
+    out = {}
+    for path in sorted(Path(folder).rglob("*")):
+        if not path.is_file() or ".git" in path.relative_to(folder).parts:
+            continue
+        # A restore under way may remove a file between the listing and the read.
+        try:
+            out[str(path.relative_to(folder))] = path.read_text()
+        except FileNotFoundError:
+            continue
+    return out
 
 
 def summary(current):
