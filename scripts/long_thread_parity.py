@@ -76,9 +76,55 @@ def server_env(temporary, name):
             "FAKE_PROVIDER_SCENARIO": str(FIXTURES / "codex_long_turns.json")}
 
 
-def start(stack, command, home, env):
+def start(stack, command, home, env, stop_timeout=5):
     return managed_server(stack, shlex.split(command), home, secrets.token_urlsafe(32), secrets.token_bytes(32),
-                          env=env)
+                          env=env, stop_timeout=stop_timeout)
+
+
+def settle(database):
+    """Waits until every run of both threads has its checkpoint: a turn's checkpoint is captured
+    after its run settles, and a server started on rows that lack one captures it then, which
+    moves the thread's updatedAt to when that server started."""
+    deadline = time.monotonic() + 90
+    while True:
+        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        owed = connection.execute(
+            "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id IN (?, ?) "
+            "AND json_extract(payload_json, '$.checkpointId') IS NULL", (THREAD, WORK_THREAD)).fetchall()
+        connection.close()
+        if not owed:
+            return
+        assert time.monotonic() < deadline, f"runs still owe their checkpoints: {owed}"
+        time.sleep(0.3)
+
+
+def max_sequence(database):
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    sequence = connection.execute("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events").fetchone()[0]
+    connection.close()
+    return sequence
+
+
+def events_after(database, sequence):
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    rows = connection.execute(
+        "SELECT sequence, event_type, stream_id, occurred_at, substr(payload_json, 1, 300) FROM orchestration_events "
+        "WHERE sequence > ? ORDER BY sequence", (sequence,)).fetchall()
+    connection.close()
+    return rows
+
+
+def assert_stopped_cleanly(database):
+    """The reference stopped its provider sessions as it shut down. One it was killed before
+    stopping would be stopped by whichever server starts next, at that server's own start time,
+    and that write moves the thread's updatedAt: the two servers would then differ by when each
+    started, not by what they read."""
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    open_sessions = connection.execute(
+        "SELECT provider_session_id, status FROM orchestration_v2_projection_provider_sessions "
+        "WHERE status NOT IN ('stopped', 'error')").fetchall()
+    connection.close()
+    assert not open_sessions, f"the reference did not stop its provider sessions: {open_sessions}"
 
 
 def run_turns(url, cookie, thread, instance, turns):
@@ -256,8 +302,11 @@ def main():
         reference_home, rust_home = temporary / "reference-home", temporary / "rust-home"
         reference_env, rust_env = server_env(temporary, "reference"), server_env(temporary, "rust")
         with ExitStack() as stack:
-            url, cookie = start(stack, args.original_command, reference_home, reference_env)
+            # A graceful stop, however slow a loaded runner makes it: see assert_stopped_cleanly.
+            url, cookie = start(stack, args.original_command, reference_home, reference_env, stop_timeout=60)
             seed(url, cookie, temporary / "workspace", args.turns)
+            settle(reference_home / "userdata/statev2.sqlite")
+        assert_stopped_cleanly(reference_home / "userdata/statev2.sqlite")
         # The reference's rows, for the Rust server's home.
         (rust_home / "userdata").mkdir(parents=True)
         source = sqlite3.connect(reference_home / "userdata/statev2.sqlite")
@@ -265,12 +314,16 @@ def main():
         source.backup(target)
         target.close()
         source.close()
+        copied = max_sequence(rust_home / "userdata/statev2.sqlite")
         found = {}
         with ExitStack() as stack:
             for name, command, home, env in (("reference", args.original_command, reference_home, reference_env),
                                              ("rust", args.rust_command, rust_home, rust_env)):
                 url, cookie = start(stack, command, home, env)
                 found[name] = answers(url, cookie)
+        # What each server wrote after the rows were copied: what a difference can come from.
+        written = {name: events_after(home / "userdata/statev2.sqlite", copied)
+                   for name, home in (("reference", reference_home), ("rust", rust_home))}
         parity_harness.assert_nothing_escaped()
     assert found["reference"][f"{WORK_THREAD}: folded groups"], "the long work thread must fold some work"
     assert f"{WORK_THREAD}: /history page 1" in found["reference"], "the long work thread must have older pages"
@@ -288,6 +341,10 @@ def main():
         else:
             print(f"FAIL {check}: {difference}")
             failed += 1
+    if failed:
+        for name, events in written.items():
+            for event in events:
+                print(f"  {name} wrote after the copy: {event}")
     print(f"{len(found['reference']) - failed}/{len(found['reference'])} long thread checks as expected")
     sys.exit(1 if failed else 0)
 

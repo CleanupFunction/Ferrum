@@ -11,6 +11,12 @@ visible timeline. With files restored, `two.txt` is gone again.
 Flows:
 - rewind to turn 1: `restoreFiles` omitted.
 - rewind to turn 1 without files: `restoreFiles: false`: the files stay.
+- claude rewind to turn 1: the same two turns on a fake Claude Code (whose CLI stays running
+  between turns), rolled back without files, then a third turn. Claude is sent nothing at the
+  rollback: its CLI closes, the provider thread's head becomes turn 1's last message, and the
+  third turn's new CLI resumes the session at it (`--resume-session-at`). Compared too: the
+  head after the rollback and after the third turn (named by its turn), and each launch's
+  session arguments.
 
 Compared after the rollback settles: the requests that rewound the fake Codex's own thread
 (`thread/read`, `thread/resume`, `thread/turns/list`, `thread/revert`, with what they named),
@@ -168,9 +174,25 @@ def opencode2_rewind_requests(log):
     return out
 
 
+def pi_rewind_requests(log, offset):
+    """The commands the server sent the fake Pi from the rollback on, in order: their type, and the
+    entry a fork names."""
+    out = []
+    if not Path(log).exists():
+        return out
+    for line in Path(log).read_text()[offset:].splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, dict) and isinstance(message.get("type"), str) and "id" in message:
+            out.append({"type": message["type"], **({"entryId": message["entryId"]} if "entryId" in message else {})})
+    return out
+
+
 def provider_thread(current):
     """The active provider thread's native session and conversation head: the head by the run whose
-    provider turn it names (its native ref), as "turn N"."""
+    provider turn it names (its native ref), as "turn N", else as it is (a fake's own entry id)."""
     active = (current.get("thread") or {}).get("activeProviderThreadId")
     ordinals = {run.get("id"): run.get("ordinal") for run in current.get("runs", [])}
     attempts = {attempt.get("id"): ordinals.get(attempt.get("runId")) for attempt in current.get("attempts", [])}
@@ -181,7 +203,7 @@ def provider_thread(current):
             head = (record.get("nativeConversationHeadRef") or {}).get("nativeId")
             return {"nativeThreadRef": (record.get("nativeThreadRef") or {}).get("nativeId"),
                     "nativeConversationHeadRef": None if head is None
-                    else f"turn {turns[head]}" if turns.get(head) else "<another id>"}
+                    else f"turn {turns[head]}" if turns.get(head) else head}
     return None
 
 
@@ -192,10 +214,13 @@ def flow(server, root, restore_files, log=None, provider="codex"):
         "type": "project.create", "commandId": "create-project", "projectId": PROJECT,
         "title": "Rewind", "workspaceRoot": str(folder)}),
         {"Cookie": server.cookie, "Content-Type": "application/json"})
-    if provider.startswith("opencode"):
+    if provider.startswith("opencode") or provider == "pi":
+        instance = "pi" if provider == "pi" else "opencode"
         server.rpc("server.updateSettings", {"patch": {"providerInstances": {
-            "opencode": {"driver": "opencode", "enabled": True}}}})
+            instance: {"driver": instance, "enabled": True}}}})
     model = {"instanceId": "opencode", "model": "anthropic/claude-opus-5-5"} if provider.startswith("opencode") \
+        else {"instanceId": "pi", "model": "default"} if provider == "pi" \
+        else {"instanceId": "claudeAgent", "model": "claude-opus-5-5"} if provider == "claude" \
         else {"instanceId": "codex", "model": "fixture"}
     launched = server.rpc("orchestration.launchThread", {
         "commandId": "launch", "threadId": THREAD, "projectId": PROJECT, "title": "Rewind",
@@ -215,6 +240,7 @@ def flow(server, root, restore_files, log=None, provider="codex"):
                "scopeId": target.get("scopeId"), "checkpointId": target.get("id")}
     if restore_files is not None:
         command["restoreFiles"] = restore_files
+    offset = len(Path(log).read_text()) if log and Path(log).exists() else 0
     reply = server.rpc("orchestration.dispatchCommand", command)
     record["dispatch"] = {"_tag": reply.get("_tag"), "cause": reply.get("cause") if reply.get("_tag") != "Success" else None}
     final = wait_for(server, lambda p: any(r.get("status") == "rolled_back" for r in p.get("runs", []))
@@ -227,6 +253,11 @@ def flow(server, root, restore_files, log=None, provider="codex"):
         record["provider thread after the rollback"] = provider_thread(final)
     elif provider == "opencode2":
         record["provider rewind requests"] = opencode2_rewind_requests(log)
+        record["provider thread after the rollback"] = provider_thread(final)
+    elif provider == "claude":
+        record["head after the rollback"] = claude_head(final)
+    elif provider == "pi":
+        record["provider rewind requests"] = pi_rewind_requests(log, offset)
         record["provider thread after the rollback"] = provider_thread(final)
     else:
         record["provider rewind requests"] = rewind_requests(log)
@@ -249,24 +280,112 @@ def rewind_opencode2(server, root, log):
     return flow(server, root, None, log, provider="opencode2")
 
 
+def rewind_pi(server, root, log):
+    return flow(server, root, None, log, provider="pi")
+
+
+def claude_scenario():
+    """claude_two_turns.json with the second turn's message uuids its own, and each turn's
+    cursor (the uuid of its last root assistant message) named by its turn."""
+    steps = json.loads((FIXTURES / "claude_two_turns.json").read_text())["steps"]
+    second = [i for i, step in enumerate(steps) if step.get("expect") == "user"][1]
+
+    def renamed(value):
+        if isinstance(value, dict):
+            return {k: (v[:-4] + "beef" if k == "uuid" and isinstance(v, str) else renamed(v))
+                    for k, v in value.items()}
+        if isinstance(value, list):
+            return [renamed(v) for v in value]
+        return value
+    steps = steps[:second] + [renamed(step) for step in steps[second:]]
+
+    def cursor(part):
+        frames = [step["send"] for step in part if isinstance(step.get("send"), dict)]
+        return [f.get("uuid") for f in frames
+                if f.get("type") == "assistant" and f.get("parent_tool_use_id") is None][-1]
+    return steps, {cursor(steps[:second]): "turn 1", cursor(steps[second:]): "turn 2"}
+
+
+CLAUDE_STEPS, CLAUDE_CURSORS = claude_scenario()
+
+
+def claude_head(current):
+    """The active provider thread's head, named by the turn whose cursor it is."""
+    active = (current.get("thread") or {}).get("activeProviderThreadId")
+    for record in current.get("providerThreads", []):
+        if record.get("id") == active:
+            ref = record.get("nativeConversationHeadRef")
+            if ref is None:
+                return None
+            return {**ref, "nativeId": CLAUDE_CURSORS.get(ref.get("nativeId"), "<another id>")}
+    return "<no provider thread>"
+
+
+def claude_launches(log):
+    """Each Claude CLI launch's session arguments, a cursor named by its turn."""
+    path = Path(str(log) + ".launch")
+    out = []
+    for line in path.read_text().splitlines() if path.exists() else []:
+        try:
+            argv = json.loads(line).get("argv") or []
+        except ValueError:
+            continue
+        flags = {}
+        for arg in argv:
+            for flag in ("--resume", "--resume-session-at", "--session-id", "--fork-session"):
+                if arg == flag or arg.startswith(flag + "="):
+                    value = arg.partition("=")[2]
+                    flags[flag] = CLAUDE_CURSORS.get(value, "<id>") if value else True
+        out.append(flags)
+    return out
+
+
+def rewind_claude(server, root, log):
+    record = flow(server, root, False, log, provider="claude")
+    server.rpc("orchestration.dispatchCommand", {
+        "type": "message.dispatch", "commandId": "third-message", "threadId": THREAD,
+        "messageId": "message:third", "text": "Third turn", "attachments": [],
+        "createdBy": "user", "creationSource": "web", "dispatchMode": {"type": "start_immediately"}})
+    third = wait_for(server, settled_with(3), 60)
+    record["after the third turn"] = {"head": claude_head(third),
+                                      **{k: v for k, v in summary(third).items() if k in ("runs", "lastRunOrdinal")}}
+    record["claude launches"] = claude_launches(log)
+    return record
+
+
 FLOWS = (("rewind to turn 1", rewind, "codex"),
          ("rewind to turn 1 without files", rewind_without_files, "codex"),
          # OpenCode 1.x forks its session before the second turn's prompt and the thread goes on
          # in the fork.
          ("opencode rewind to turn 1", rewind_opencode, "opencode"),
          # OpenCode 2 reverts its session in place before the second turn's prompt.
-         ("opencode2 rewind to turn 1", rewind_opencode2, "opencode2"))
+         ("opencode2 rewind to turn 1", rewind_opencode2, "opencode2"),
+         # Claude is sent nothing: its CLI closes, and the third turn resumes at turn 1's message.
+         ("claude rewind to turn 1", rewind_claude, "claude"),
+         # Pi forks its session file before the second turn's prompt, and the thread goes on in
+         # the fork.
+         ("pi rewind to turn 1", rewind_pi, "pi"))
 
 
 def scenario(tmp, name, provider="codex"):
+    if provider == "pi":
+        steps = json.loads((FIXTURES / "pi_two_turns.json").read_text())
+        steps["piSession"] = True
+        path = tmp / f"{name}.json"
+        path.write_text(json.dumps(steps))
+        return path
     if provider.startswith("opencode"):
         steps = json.loads((FIXTURES / f"{provider}_two_turns.json").read_text())
         steps["serve"]["conversations"] = True
         path = tmp / f"{name}.json"
         path.write_text(json.dumps(steps))
         return path
-    steps = json.loads((FIXTURES / "codex_two_turns_rollback.json").read_text())
-    starts = [i for i, step in enumerate(steps["steps"]) if step.get("expect") == "turn/start"]
+    if provider == "claude":
+        steps = {"steps": json.loads(json.dumps(CLAUDE_STEPS))}
+        starts = [i for i, step in enumerate(steps["steps"]) if step.get("expect") == "user"]
+    else:
+        steps = json.loads((FIXTURES / "codex_two_turns_rollback.json").read_text())
+        starts = [i for i, step in enumerate(steps["steps"]) if step.get("expect") == "turn/start"]
     for at, written in reversed(list(zip(starts, TURN_FILES))):
         steps["steps"].insert(at + 1, {"writeFiles": written})
     path = tmp / f"{name}.json"
