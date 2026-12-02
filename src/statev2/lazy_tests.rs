@@ -82,7 +82,7 @@ fn synthetic_thread(index: usize) -> Value {
         let last = n == runs;
         let mut status = "completed";
         let mut queue_held = false;
-        let mut intent = "turn";
+        let mut intent = "turn_start";
         let mut started = true;
         match case {
             1 | 2 if last => status = "running",
@@ -200,6 +200,7 @@ fn synthetic_thread(index: usize) -> Value {
         user_item["id"] = json!(format!("turn-item:message:{}", uri(&message)));
         user_item["messageId"] = json!(message);
         user_item["inputIntent"] = json!(intent);
+        user_item["createdBy"] = json!(if compaction || wake { "agent" } else { "user" });
         push(&mut out, "turnItems", user_item);
         for k in 1..5 {
             let mut bulk = item(

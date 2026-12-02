@@ -320,8 +320,13 @@ async fn thread_snapshot(control: &ControlState, params: &Value) -> Option<(Valu
     // A thread only its slim records hold is read for this snapshot alone,
     // outside the store lock, and not kept (`detached_projection`).
     // A bounded snapshot reads only its window's records.
-    let window = (params["acceptBoundedSnapshot"] == true)
-        .then_some(crate::thread_history::Window::Snapshot);
+    let window = (params["acceptBoundedSnapshot"] == true).then_some(
+        if params["acceptDeferredWork"] == true {
+            crate::thread_history::Window::Deferred
+        } else {
+            crate::thread_history::Window::Snapshot
+        },
+    );
     let detached = control.detached_projection(thread_id, window).await;
     // The store first: a commit holds it while it numbers itself, so the
     // sequence read under it is the snapshot's.

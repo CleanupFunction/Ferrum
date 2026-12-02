@@ -4876,6 +4876,7 @@
         "device_ssh_parity.py",
         "device_tools_parity.py",
         "feedback_parity.py",
+        "long_thread_parity.py",
         "managed_policy_parity.py",
         "preview_provider_parity.py",
         "preview_tunnel_parity.py",
