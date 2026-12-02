@@ -4869,6 +4869,7 @@
       "usage": "client",
       "existingCoverage": [
         "bitbucket_settings_parity.py",
+        "checkpoint_rewind_parity.py",
         "client_thread_parity.py",
         "config_parity.py",
         "config_snapshot_parity.py",
