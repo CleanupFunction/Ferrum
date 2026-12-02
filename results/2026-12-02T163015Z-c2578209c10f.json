@@ -1,0 +1,976 @@
+{
+ "schema": 1,
+ "meta": {
+  "commit": "c2578209c10fa72bc914dab4f2249f462e70f630",
+  "reference": "2e830d77334715a72602d907ed7d78d8cfc430d1",
+  "date": "2026-12-02T16:16:02Z",
+  "host": {
+   "cpu": "AMD EPYC 7763 64-Core Processor",
+   "cpus": 4,
+   "os": "Linux 7.0.0-1020-azure",
+   "python": "3.12.3"
+  },
+  "config": {
+   "startup_runs": 5,
+   "latency_runs": 3,
+   "turn_runs": 3,
+   "samples": 200,
+   "warmup": 20,
+   "lanes": 8,
+   "turns": 5,
+   "settle": 3.0,
+   "idle": 10.0,
+   "large_runs": 2,
+   "large_threads": 2000,
+   "open_runs": 1,
+   "open_threads": 8,
+   "open_turns": 8,
+   "open_pad_kb": 1024
+  },
+  "node": "v26.13.1"
+ },
+ "size": {
+  "rust": {
+   "binary": 79722896,
+   "total": 79722896,
+   "comparable": 79722896
+  },
+  "original": {
+   "node": 150348872,
+   "bundle": 24172133,
+   "external_packages": 150132649,
+   "external_package_count": 21,
+   "total": 324653654,
+   "without_rust_counterpart": 111854819,
+   "comparable": 212798835
+  }
+ },
+ "startup": {
+  "original": {
+   "listen_ms": [
+    2810.714200999996,
+    2725.2578019999874,
+    2856.103709000081,
+    2778.073221999989,
+    2814.0553929999896
+   ],
+   "first_rpc_ms": [
+    3156.4547820000826,
+    3054.292329999953,
+    3212.0455550000315,
+    3104.4035399999075,
+    3135.626231999936
+   ],
+   "idle_rss_kb": [
+    524784,
+    523736,
+    523348,
+    523968,
+    524480
+   ],
+   "idle_cpu_ms": [
+    20.000000000000462,
+    309.9999999999996,
+    19.999999999999574,
+    30.00000000000025,
+    40.000000000000036
+   ]
+  },
+  "rust": {
+   "listen_ms": [
+    53.46815500001867,
+    54.50210500009689,
+    53.6152109999648,
+    53.79228900005728,
+    55.33254700003454
+   ],
+   "first_rpc_ms": [
+    84.23492200006422,
+    93.19592600002125,
+    96.96470400001544,
+    88.92086000003019,
+    91.24749499994778
+   ],
+   "idle_rss_kb": [
+    42556,
+    42648,
+    42784,
+    42912,
+    42836
+   ],
+   "idle_cpu_ms": [
+    20.000000000000004,
+    10.000000000000009,
+    20.000000000000004,
+    0.0,
+    10.000000000000009
+   ]
+  }
+ },
+ "latency": {
+  "original": {
+   "server.getConfig": {
+    "p50_ms": [
+     5.694291500049076,
+     5.821025499983534,
+     6.629032999967421
+    ],
+    "p95_ms": [
+     6.923827800011396,
+     7.538572649946218,
+     7.609858650079107
+    ]
+   },
+   "server.getSettings": {
+    "p50_ms": [
+     0.6812865000256352,
+     0.6617604999519244,
+     0.6701510000084454
+    ],
+    "p95_ms": [
+     0.8856238500754899,
+     0.8451153999658347,
+     0.9244976000161387
+    ]
+   },
+   "orchestration.subscribeShell": {
+    "p50_ms": [
+     4.341905500041321,
+     4.488332500045544,
+     4.791568500024823
+    ],
+    "p95_ms": [
+     6.711301050046361,
+     6.579259850065001,
+     6.944847649958774
+    ]
+   },
+   "orchestration.subscribeThread": {
+    "p50_ms": [
+     16.87576749998243,
+     17.28211250002687,
+     17.105592500001876
+    ],
+    "p95_ms": [
+     18.830486350077535,
+     19.55271005010104,
+     19.694012999963206
+    ]
+   },
+   "orchestration.getThreadProjection": {
+    "p50_ms": [
+     14.004676500007918,
+     14.164556500020353,
+     14.024791499991807
+    ],
+    "p95_ms": [
+     15.586486950013525,
+     15.703602499985436,
+     15.265313100030653
+    ]
+   },
+   "orchestration.getTurnDiff": {
+    "p50_ms": [
+     24.502364999932524,
+     25.16895450003176,
+     24.360910499979127
+    ],
+    "p95_ms": [
+     27.80727775008245,
+     27.920112549975332,
+     27.320307300084323
+    ]
+   }
+  },
+  "rust": {
+   "server.getConfig": {
+    "p50_ms": [
+     3.5786374999702275,
+     3.707387499957804,
+     3.5306179999565757
+    ],
+    "p95_ms": [
+     3.7770454000110485,
+     4.13774339997417,
+     3.6682449499153336
+    ]
+   },
+   "server.getSettings": {
+    "p50_ms": [
+     0.5834135000100105,
+     0.5333249999921463,
+     0.5878519999100718
+    ],
+    "p95_ms": [
+     0.6239826999433262,
+     0.5766210500439684,
+     0.625912450055921
+    ]
+   },
+   "orchestration.subscribeShell": {
+    "p50_ms": [
+     1.931059500009269,
+     1.9010375000334534,
+     1.8873930000040673
+    ],
+    "p95_ms": [
+     2.053700450079532,
+     2.0774610999296783,
+     2.0756385000652244
+    ]
+   },
+   "orchestration.subscribeThread": {
+    "p50_ms": [
+     6.084433999944849,
+     6.079012000043349,
+     5.929023499959385
+    ],
+    "p95_ms": [
+     6.623500850008669,
+     6.6033087999755935,
+     6.222126300036734
+    ]
+   },
+   "orchestration.getThreadProjection": {
+    "p50_ms": [
+     5.568859000049997,
+     5.509539999991375,
+     5.479997000009007
+    ],
+    "p95_ms": [
+     5.773663200096735,
+     5.695299049972392,
+     5.678445849952141
+    ]
+   },
+   "orchestration.getTurnDiff": {
+    "p50_ms": [
+     1.7764665000186142,
+     1.7648574999498123,
+     1.7778449999923396
+    ],
+    "p95_ms": [
+     1.865645800035054,
+     1.9099201499500396,
+     1.8745652999939466
+    ]
+   }
+  }
+ },
+ "turns": {
+  "codex": {
+   "original": {
+    "turns_per_s": [
+     4.537865058963368,
+     4.498797464296021,
+     4.398119749886023
+    ],
+    "turn_p50_ms": [
+     1608.684191000009,
+     1655.5565019999676,
+     1642.1689920000517
+    ],
+    "cpu_s": [
+     14.009999999999998,
+     14.07,
+     14.579999999999998
+    ],
+    "cpu_per_turn_ms": [
+     350.24999999999994,
+     351.75,
+     364.49999999999994
+    ],
+    "peak_rss_kb": [
+     652212,
+     655620,
+     666408
+    ],
+    "peak_tree_rss_kb": [
+     731712,
+     734076,
+     745532
+    ]
+   },
+   "rust": {
+    "turns_per_s": [
+     4.38945439038798,
+     4.346481441977145,
+     4.225001038148752
+    ],
+    "turn_p50_ms": [
+     1931.2643630000252,
+     1983.295202000022,
+     2139.6541254999875
+    ],
+    "cpu_s": [
+     11.010000000000002,
+     11.05,
+     11.63
+    ],
+    "cpu_per_turn_ms": [
+     275.25000000000006,
+     276.25,
+     290.75
+    ],
+    "peak_rss_kb": [
+     61984,
+     62252,
+     60636
+    ],
+    "peak_tree_rss_kb": [
+     62220,
+     62548,
+     61024
+    ]
+   }
+  },
+  "claude": {
+   "original": {
+    "turns_per_s": [
+     3.641834785951434,
+     3.7727093142837322,
+     3.7844480466747092
+    ],
+    "turn_p50_ms": [
+     1911.0853675000499,
+     1914.6841090000635,
+     1819.5908115000066
+    ],
+    "cpu_s": [
+     18.02,
+     18.0,
+     17.69
+    ],
+    "cpu_per_turn_ms": [
+     450.5,
+     450.0,
+     442.25000000000006
+    ],
+    "peak_rss_kb": [
+     672936,
+     664828,
+     671484
+    ],
+    "peak_tree_rss_kb": [
+     760680,
+     756524,
+     759992
+    ]
+   },
+   "rust": {
+    "turns_per_s": [
+     3.4317436771264433,
+     3.3895858688487475,
+     3.4342687705651698
+    ],
+    "turn_p50_ms": [
+     2462.0990260000326,
+     2589.819788499881,
+     2494.8414010000306
+    ],
+    "cpu_s": [
+     15.780000000000001,
+     16.06,
+     15.730000000000002
+    ],
+    "cpu_per_turn_ms": [
+     394.5,
+     401.49999999999994,
+     393.25000000000006
+    ],
+    "peak_rss_kb": [
+     61692,
+     62536,
+     60392
+    ],
+    "peak_tree_rss_kb": [
+     61824,
+     62536,
+     60768
+    ]
+   }
+  }
+ },
+ "large": {
+  "original": {
+   "idle_cpu_ms": [
+    29.999999999999364,
+    320.0000000000003
+   ],
+   "idle_rss_kb": [
+    524304,
+    522620
+   ],
+   "seed_s": [
+    12.11216767299993,
+    13.097696821
+   ]
+  },
+  "rust": {
+   "idle_cpu_ms": [
+    20.000000000000018,
+    10.000000000000009
+   ],
+   "idle_rss_kb": [
+    141404,
+    154580
+   ],
+   "seed_s": [
+    1.788757184999895,
+    1.7773227269999552
+   ]
+  }
+ },
+ "open": {
+  "original": {
+   "open_peak_rss_kb": [
+    1145080
+   ],
+   "open_get_p99_ms": [
+    44.42335499993533
+   ],
+   "open_get_max_ms": [
+    44.42335499993533
+   ],
+   "open_s": [
+    2.065213400999937
+   ]
+  },
+  "rust": {
+   "open_peak_rss_kb": [
+    448236
+   ],
+   "open_get_p99_ms": [
+    2.2455270000136807
+   ],
+   "open_get_max_ms": [
+    2.2455270000136807
+   ],
+   "open_s": [
+    2.4608362639999086
+   ]
+  }
+ },
+ "summary": [
+  {
+   "section": "size",
+   "metric": "comparable",
+   "label": "Installed size",
+   "unit": "MiB",
+   "lower_is_better": true,
+   "original": {
+    "median": 202.9407835006714,
+    "min": 202.9407835006714,
+    "max": 202.9407835006714,
+    "n": 1
+   },
+   "rust": {
+    "median": 76.02967834472656,
+    "min": 76.02967834472656,
+    "max": 76.02967834472656,
+    "n": 1
+   },
+   "ratio": 2.669231120254337
+  },
+  {
+   "section": "startup",
+   "metric": "first_rpc_ms",
+   "label": "Start to first RPC",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 3135.626231999936,
+    "min": 3054.292329999953,
+    "max": 3212.0455550000315,
+    "n": 5
+   },
+   "rust": {
+    "median": 91.24749499994778,
+    "min": 84.23492200006422,
+    "max": 96.96470400001544,
+    "n": 5
+   },
+   "ratio": 34.36397056162178
+  },
+  {
+   "section": "startup",
+   "metric": "idle_rss_kb",
+   "label": "Memory at idle (RSS)",
+   "unit": "MiB",
+   "lower_is_better": true,
+   "original": {
+    "median": 511.6875,
+    "min": 511.08203125,
+    "max": 512.484375,
+    "n": 5
+   },
+   "rust": {
+    "median": 41.78125,
+    "min": 41.55859375,
+    "max": 41.90625,
+    "n": 5
+   },
+   "ratio": 12.24682124158564
+  },
+  {
+   "section": "startup",
+   "metric": "idle_cpu_ms",
+   "label": "CPU while idle (per 10 s)",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 30.00000000000025,
+    "min": 19.999999999999574,
+    "max": 309.9999999999996,
+    "n": 5
+   },
+   "rust": {
+    "median": 10.000000000000009,
+    "min": 0.0,
+    "max": 20.000000000000004,
+    "n": 5
+   },
+   "ratio": 3.000000000000022
+  },
+  {
+   "section": "large",
+   "metric": "idle_cpu_ms",
+   "label": "CPU while idle, large database with clients (per 10 s)",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 174.99999999999983,
+    "min": 29.999999999999364,
+    "max": 320.0000000000003,
+    "n": 2
+   },
+   "rust": {
+    "median": 15.000000000000014,
+    "min": 10.000000000000009,
+    "max": 20.000000000000018,
+    "n": 2
+   },
+   "ratio": 11.666666666666645
+  },
+  {
+   "section": "large",
+   "metric": "idle_rss_kb",
+   "label": "Memory at idle, large database",
+   "unit": "MiB",
+   "lower_is_better": true,
+   "original": {
+    "median": 511.193359375,
+    "min": 510.37109375,
+    "max": 512.015625,
+    "n": 2
+   },
+   "rust": {
+    "median": 144.5234375,
+    "min": 138.08984375,
+    "max": 150.95703125,
+    "n": 2
+   },
+   "ratio": 3.5370965998162065
+  },
+  {
+   "section": "open",
+   "metric": "open_peak_rss_kb",
+   "label": "Peak memory, 3 clients opening long threads",
+   "unit": "MiB",
+   "lower_is_better": true,
+   "original": {
+    "median": 1118.2421875,
+    "min": 1118.2421875,
+    "max": 1118.2421875,
+    "n": 1
+   },
+   "rust": {
+    "median": 437.73046875,
+    "min": 437.73046875,
+    "max": 437.73046875,
+    "n": 1
+   },
+   "ratio": 2.5546363968980628
+  },
+  {
+   "section": "open",
+   "metric": "open_get_p99_ms",
+   "label": "GET / p99 while 3 clients open long threads",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 44.42335499993533,
+    "min": 44.42335499993533,
+    "max": 44.42335499993533,
+    "n": 1
+   },
+   "rust": {
+    "median": 2.2455270000136807,
+    "min": 2.2455270000136807,
+    "max": 2.2455270000136807,
+    "n": 1
+   },
+   "ratio": 19.7830420207215
+  },
+  {
+   "section": "turns:codex",
+   "metric": "peak_rss_kb",
+   "label": "Peak memory, Codex turns",
+   "unit": "MiB",
+   "lower_is_better": true,
+   "original": {
+    "median": 640.25390625,
+    "min": 636.92578125,
+    "max": 650.7890625,
+    "n": 3
+   },
+   "rust": {
+    "median": 60.53125,
+    "min": 59.21484375,
+    "max": 60.79296875,
+    "n": 3
+   },
+   "ratio": 10.577245740836345
+  },
+  {
+   "section": "turns:claude",
+   "metric": "peak_rss_kb",
+   "label": "Peak memory, Claude turns",
+   "unit": "MiB",
+   "lower_is_better": true,
+   "original": {
+    "median": 655.74609375,
+    "min": 649.24609375,
+    "max": 657.1640625,
+    "n": 3
+   },
+   "rust": {
+    "median": 60.24609375,
+    "min": 58.9765625,
+    "max": 61.0703125,
+    "n": 3
+   },
+   "ratio": 10.884458276599883
+  },
+  {
+   "section": "turns:codex",
+   "metric": "turns_per_s",
+   "label": "Codex turns per second",
+   "unit": "/s",
+   "lower_is_better": false,
+   "original": {
+    "median": 4.498797464296021,
+    "min": 4.398119749886023,
+    "max": 4.537865058963368,
+    "n": 3
+   },
+   "rust": {
+    "median": 4.346481441977145,
+    "min": 4.225001038148752,
+    "max": 4.38945439038798,
+    "n": 3
+   },
+   "ratio": 0.9661429474147909
+  },
+  {
+   "section": "turns:claude",
+   "metric": "turns_per_s",
+   "label": "Claude turns per second",
+   "unit": "/s",
+   "lower_is_better": false,
+   "original": {
+    "median": 3.7727093142837322,
+    "min": 3.641834785951434,
+    "max": 3.7844480466747092,
+    "n": 3
+   },
+   "rust": {
+    "median": 3.4317436771264433,
+    "min": 3.3895858688487475,
+    "max": 3.4342687705651698,
+    "n": 3
+   },
+   "ratio": 0.9096231358545516
+  },
+  {
+   "section": "turns:codex",
+   "metric": "cpu_per_turn_ms",
+   "label": "CPU per Codex turn",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 351.75,
+    "min": 350.24999999999994,
+    "max": 364.49999999999994,
+    "n": 3
+   },
+   "rust": {
+    "median": 276.25,
+    "min": 275.25000000000006,
+    "max": 290.75,
+    "n": 3
+   },
+   "ratio": 1.2733031674208144
+  },
+  {
+   "section": "turns:claude",
+   "metric": "cpu_per_turn_ms",
+   "label": "CPU per Claude turn",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 450.0,
+    "min": 442.25000000000006,
+    "max": 450.5,
+    "n": 3
+   },
+   "rust": {
+    "median": 394.5,
+    "min": 393.25000000000006,
+    "max": 401.49999999999994,
+    "n": 3
+   },
+   "ratio": 1.1406844106463878
+  },
+  {
+   "section": "latency",
+   "metric": "server.getConfig/p50_ms",
+   "label": "server.getConfig p50",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 5.821025499983534,
+    "min": 5.694291500049076,
+    "max": 6.629032999967421,
+    "n": 3
+   },
+   "rust": {
+    "median": 3.5786374999702275,
+    "min": 3.5306179999565757,
+    "max": 3.707387499957804,
+    "n": 3
+   },
+   "ratio": 1.6266038401575913
+  },
+  {
+   "section": "latency",
+   "metric": "server.getConfig/p95_ms",
+   "label": "server.getConfig p95",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 7.538572649946218,
+    "min": 6.923827800011396,
+    "max": 7.609858650079107,
+    "n": 3
+   },
+   "rust": {
+    "median": 3.7770454000110485,
+    "min": 3.6682449499153336,
+    "max": 4.13774339997417,
+    "n": 3
+   },
+   "ratio": 1.9958914578903835
+  },
+  {
+   "section": "latency",
+   "metric": "server.getSettings/p50_ms",
+   "label": "server.getSettings p50",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 0.6701510000084454,
+    "min": 0.6617604999519244,
+    "max": 0.6812865000256352,
+    "n": 3
+   },
+   "rust": {
+    "median": 0.5834135000100105,
+    "min": 0.5333249999921463,
+    "max": 0.5878519999100718,
+    "n": 3
+   },
+   "ratio": 1.1486724252986031
+  },
+  {
+   "section": "latency",
+   "metric": "server.getSettings/p95_ms",
+   "label": "server.getSettings p95",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 0.8856238500754899,
+    "min": 0.8451153999658347,
+    "max": 0.9244976000161387,
+    "n": 3
+   },
+   "rust": {
+    "median": 0.6239826999433262,
+    "min": 0.5766210500439684,
+    "max": 0.625912450055921,
+    "n": 3
+   },
+   "ratio": 1.419308340048414
+  },
+  {
+   "section": "latency",
+   "metric": "orchestration.subscribeShell/p50_ms",
+   "label": "orchestration.subscribeShell p50",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 4.488332500045544,
+    "min": 4.341905500041321,
+    "max": 4.791568500024823,
+    "n": 3
+   },
+   "rust": {
+    "median": 1.9010375000334534,
+    "min": 1.8873930000040673,
+    "max": 1.931059500009269,
+    "n": 3
+   },
+   "ratio": 2.360991037770986
+  },
+  {
+   "section": "latency",
+   "metric": "orchestration.subscribeShell/p95_ms",
+   "label": "orchestration.subscribeShell p95",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 6.711301050046361,
+    "min": 6.579259850065001,
+    "max": 6.944847649958774,
+    "n": 3
+   },
+   "rust": {
+    "median": 2.0756385000652244,
+    "min": 2.053700450079532,
+    "max": 2.0774610999296783,
+    "n": 3
+   },
+   "ratio": 3.2333670096384637
+  },
+  {
+   "section": "latency",
+   "metric": "orchestration.subscribeThread/p50_ms",
+   "label": "orchestration.subscribeThread p50",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 17.105592500001876,
+    "min": 16.87576749998243,
+    "max": 17.28211250002687,
+    "n": 3
+   },
+   "rust": {
+    "median": 6.079012000043349,
+    "min": 5.929023499959385,
+    "max": 6.084433999944849,
+    "n": 3
+   },
+   "ratio": 2.813877074083732
+  },
+  {
+   "section": "latency",
+   "metric": "orchestration.subscribeThread/p95_ms",
+   "label": "orchestration.subscribeThread p95",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 19.55271005010104,
+    "min": 18.830486350077535,
+    "max": 19.694012999963206,
+    "n": 3
+   },
+   "rust": {
+    "median": 6.6033087999755935,
+    "min": 6.222126300036734,
+    "max": 6.623500850008669,
+    "n": 3
+   },
+   "ratio": 2.961047354043674
+  },
+  {
+   "section": "latency",
+   "metric": "orchestration.getThreadProjection/p50_ms",
+   "label": "orchestration.getThreadProjection p50",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 14.024791499991807,
+    "min": 14.004676500007918,
+    "max": 14.164556500020353,
+    "n": 3
+   },
+   "rust": {
+    "median": 5.509539999991375,
+    "min": 5.479997000009007,
+    "max": 5.568859000049997,
+    "n": 3
+   },
+   "ratio": 2.545546724411432
+  },
+  {
+   "section": "latency",
+   "metric": "orchestration.getThreadProjection/p95_ms",
+   "label": "orchestration.getThreadProjection p95",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 15.586486950013525,
+    "min": 15.265313100030653,
+    "max": 15.703602499985436,
+    "n": 3
+   },
+   "rust": {
+    "median": 5.695299049972392,
+    "min": 5.678445849952141,
+    "max": 5.773663200096735,
+    "n": 3
+   },
+   "ratio": 2.736728451526892
+  },
+  {
+   "section": "latency",
+   "metric": "orchestration.getTurnDiff/p50_ms",
+   "label": "orchestration.getTurnDiff p50",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 24.502364999932524,
+    "min": 24.360910499979127,
+    "max": 25.16895450003176,
+    "n": 3
+   },
+   "rust": {
+    "median": 1.7764665000186142,
+    "min": 1.7648574999498123,
+    "max": 1.7778449999923396,
+    "n": 3
+   },
+   "ratio": 13.792753761287242
+  },
+  {
+   "section": "latency",
+   "metric": "orchestration.getTurnDiff/p95_ms",
+   "label": "orchestration.getTurnDiff p95",
+   "unit": "ms",
+   "lower_is_better": true,
+   "original": {
+    "median": 27.80727775008245,
+    "min": 27.320307300084323,
+    "max": 27.920112549975332,
+    "n": 3
+   },
+   "rust": {
+    "median": 1.8745652999939466,
+    "min": 1.865645800035054,
+    "max": 1.9099201499500396,
+    "n": 3
+   },
+   "ratio": 14.833987245028084
+  }
+ ]
+}
