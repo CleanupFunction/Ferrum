@@ -147,6 +147,7 @@ pub const PROTOCOL_VERSION: u32 = 2;
 mod background_work;
 mod commit_timing;
 mod compact_ids;
+mod deferred_work;
 pub mod event_log;
 pub mod persistence;
 pub mod platform;

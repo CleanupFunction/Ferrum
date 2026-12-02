@@ -625,34 +625,6 @@ pub(crate) fn parse_citation(href: &str) -> Option<(String, Option<String>)> {
     valid.then_some((text, comment))
 }
 
-/// `isInlineWorkOutput` for a `dynamic_tool` item's stored JSON.
-fn inline_work_output(item: &Value, payload: &str) -> bool {
-    if item["type"] != "dynamic_tool" {
-        return false;
-    }
-    let lower = payload.to_lowercase();
-    if [
-        "htmlrender",
-        "t3mcpapp",
-        "\"viewedimagepath\"",
-        "sentmessage",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-    {
-        return true;
-    }
-    let Some(start) = lower.find("\"toolname\":\"") else {
-        return false;
-    };
-    let rest = &lower[start + "\"toolname\":\"".len()..];
-    static TOOL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    TOOL.get_or_init(|| {
-        regex::Regex::new(r#"(?s)(?:delegate.task|send.to.user)""#).expect("pattern")
-    })
-    .is_match(rest)
-}
-
 fn value_of(
     source: Source,
     record: &Value,
@@ -669,7 +641,9 @@ fn value_of(
             .as_str()
             .and_then(search_text)
             .map_or(Sql::Null, Sql::Text),
-        InlineWorkOutput => Sql::Integer(inline_work_output(record, payload) as i64),
+        InlineWorkOutput => {
+            Sql::Integer(crate::deferred_work::inline_work_output(record, payload) as i64)
+        }
     }
 }
 

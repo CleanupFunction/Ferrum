@@ -45,6 +45,12 @@ pub(crate) fn encode_cursor(seq: u64, st: &str, si: &str, p: u64) -> String {
     URL_SAFE_NO_PAD.encode(json!({"v":1,"seq":seq,"st":st,"si":si,"p":p}).to_string())
 }
 
+/// An inclusive cursor (`inclusive: true`): a deferred work group's, at its last row's ordinal.
+pub(crate) fn encode_inclusive_cursor(seq: u64, st: &str, si: &str, p: i64) -> String {
+    URL_SAFE_NO_PAD
+        .encode(json!({"v":1,"seq":seq,"st":st,"si":si,"p":p,"inclusive":true}).to_string())
+}
+
 /// `decodeThreadHistoryCursor`, or `None` for one the reference refuses.
 pub(crate) fn decode_cursor(cursor: &str) -> Option<Cursor> {
     if cursor.is_empty() || cursor.len() > CURSOR_MAX_LENGTH {
@@ -279,6 +285,18 @@ pub(crate) struct PageOptions<'a> {
     pub through_entry_id: Option<&'a str>,
     /// `view=conversation`: only conversation rows, once the history has a user turn.
     pub conversation_only: bool,
+    /// `deferWork=1` (folded work) or `view=work` (a folded group's rows), with what folding
+    /// reads of the thread.
+    pub work: Option<(WorkMode, &'a crate::deferred_work::WorkContext<'a>)>,
+}
+
+/// How a history page treats deferred work.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum WorkMode {
+    /// `deferWork=1`: long stretches of finished work fold into their first row.
+    Deferred,
+    /// `view=work`: the rows of one folded group, from its first row (`throughEntryId`).
+    Work,
 }
 
 /// `olderHistoryPagePolicy`: older pages allow twice a snapshot's turns, and a targeted page
@@ -339,9 +357,41 @@ pub(crate) fn history_page(
             row
         })
         .collect();
-    let policy = older_policy(&indexed, &decoded, options.through_entry_id);
-    let end = cursor_end(&indexed, &decoded);
-    let (items, page_cursor, page_more) = select_older(&indexed, end, seq, policy, &|_| 0);
+    let mut policy = older_policy(&indexed, &decoded, options.through_entry_id);
+    let (items, page_cursor, page_more) = match options.work {
+        None => {
+            let end = cursor_end(&indexed, &decoded);
+            select_older(&indexed, end, seq, policy, &|_| 0)
+        }
+        Some((WorkMode::Deferred, work)) => {
+            let blocked = crate::deferred_work::WorkContext::blocked(indexed.iter().map(item));
+            let folded = work.fold(&indexed, &blocked);
+            // Folding can hide the cursor's row: the page ends at the first row kept from it on.
+            let end = indexed
+                .get(cursor_end(&indexed, &decoded))
+                .and_then(|cursor_row| {
+                    folded
+                        .iter()
+                        .position(|row| position(row) >= position(cursor_row))
+                })
+                .unwrap_or(folded.len());
+            select_older(&folded, end, seq, policy, &|_| 0)
+        }
+        Some((WorkMode::Work, work)) => {
+            // `selectDeferredWorkPage`: the group lies between its first row and the cursor.
+            let end = cursor_end(&indexed, &decoded);
+            let start = indexed.iter().position(|row| {
+                options.through_entry_id.is_some()
+                    && row["sourceItemId"].as_str() == options.through_entry_id
+            })?;
+            if start >= end {
+                return None;
+            }
+            let rows = work.work_rows(&indexed, start, end);
+            policy = PAGE_POLICY;
+            select_older(&rows, rows.len(), seq, policy, &|_| 0)
+        }
+    };
     // A conversation view drops work rows once the history up to the page has a user turn.
     let page_end = items.last().map_or(0, |row| position(row) as usize + 1);
     let has_user_turns = options.conversation_only
@@ -359,7 +409,11 @@ pub(crate) fn history_page(
     // The rows again within the byte budget, as the reference bounds what it read.
     let (bounded, bounded_cursor, bounded_more) =
         select_older(&items, items.len(), seq, policy, &default_row_cost);
-    let requests = missing_interrupt_requests(&indexed, &bounded);
+    let requests = if matches!(options.work, Some((WorkMode::Work, _))) {
+        Vec::new()
+    } else {
+        missing_interrupt_requests(&indexed, &bounded)
+    };
     let mut page: Vec<Value> = requests.into_iter().chain(bounded).collect();
     renumber(&mut page);
     if options.conversation_only {
@@ -618,6 +672,45 @@ fn active(value: &Value, statuses: &[&str]) -> bool {
         .is_some_and(|s| statuses.contains(&s))
 }
 
+/// `getThreadSnapshotWindow`'s `long_turn` with deferred work: more than `max_turn_items` of the
+/// newest rows sure to keep their own row (`visible_tail`: the newest `TURN_SNAPSHOT_ROW_LIMIT`
+/// timeline rows from the boundary on that are not work, and the live run's rows) are in the
+/// newest user turn, so the window pages from inside that turn with the snapshot's row limit.
+fn long_turn(
+    rows: &[Value],
+    boundary: Option<usize>,
+    latest: usize,
+    work: &crate::deferred_work::WorkContext<'_>,
+    projection: &Value,
+) -> bool {
+    let ordinal = |row: &Value| item(row)["ordinal"].as_i64().unwrap_or_default();
+    let from = boundary.map_or(i64::MIN, |index| ordinal(&rows[index]));
+    let mut tail: Vec<i64> = rows
+        .iter()
+        .filter(|row| ordinal(row) >= from)
+        .filter(|row| {
+            !item(row)["type"]
+                .as_str()
+                .is_some_and(|kind| crate::deferred_work::DEFERRED_WORK_TYPES.contains(&kind))
+        })
+        .map(ordinal)
+        .rev()
+        .take(TURN_SNAPSHOT_ROW_LIMIT)
+        .collect();
+    let mut live: Vec<i64> = work
+        .live_run_ordinals(array(projection, "attempts"))
+        .into_iter()
+        .filter(|at| *at >= from)
+        .collect();
+    live.sort_unstable_by(|a, b| b.cmp(a));
+    tail.extend(live.into_iter().take(TURN_SNAPSHOT_ROW_LIMIT));
+    tail.sort_unstable_by(|a, b| b.cmp(a));
+    tail.dedup();
+    tail.truncate(TURN_SNAPSHOT_ROW_LIMIT);
+    let latest = ordinal(&rows[latest]);
+    tail.iter().filter(|at| **at >= latest).count() > PAGE_POLICY.max_turn_items
+}
+
 /// The projection a bounded snapshot reads (`getThreadSnapshotWindow` with `userTurnLimit`):
 ///
 /// - rows from the `max_user_turns + 2`th newest user turn on (or the `MAX_RAW_TURNS + 2`th
@@ -627,8 +720,12 @@ fn active(value: &Value, statuses: &[&str]) -> bool {
 /// - those rows renumbered from 0 as its timeline, so the window's cursor counts from there, and
 ///   as its turn items with the pending request cards;
 /// - the runs, attempts, nodes, subagents and provider sessions of those rows, and the live ones.
-fn snapshot_read(projection: &Value, kept: &Kept) -> Value {
-    snapshot_read_with(projection, PAGE_POLICY.max_user_turns, kept)
+fn snapshot_read(
+    projection: &Value,
+    kept: &Kept,
+    defer: Option<&crate::deferred_work::WorkContext<'_>>,
+) -> Value {
+    snapshot_read_with(projection, PAGE_POLICY.max_user_turns, kept, defer)
 }
 
 /// [`snapshot_read`] with `user_turn_limit` user turns (`userTurnLimit`), or, without one, only
@@ -638,8 +735,10 @@ fn snapshot_read_with(
     projection: &Value,
     user_turn_limit: Option<usize>,
     kept_too: &Kept,
+    defer: Option<&crate::deferred_work::WorkContext<'_>>,
 ) -> Value {
-    let rows = array(projection, "visibleTurnItems");
+    let timeline = array(projection, "visibleTurnItems");
+    let mut rows = timeline;
     let limit = user_turn_limit.unwrap_or(0) + 2;
     let items: Vec<&Value> = rows.iter().map(item).collect();
     let starts = turn_starts(&items);
@@ -647,24 +746,58 @@ fn snapshot_read_with(
         .filter(|&i| starts[i] && item(&rows[i])["createdBy"] == "user")
         .collect();
     let anchors: Vec<usize> = (0..rows.len()).filter(|&i| starts[i]).collect();
-    let boundary = if user_turn_limit.is_none() {
-        0
+    let found = if user_turn_limit.is_none() {
+        None
     } else if user_turns.len() >= limit {
-        user_turns[user_turns.len() - limit]
+        Some(user_turns[user_turns.len() - limit])
     } else if anchors.len() >= MAX_RAW_TURNS + 2 {
-        anchors[anchors.len() - (MAX_RAW_TURNS + 2)]
+        Some(anchors[anchors.len() - (MAX_RAW_TURNS + 2)])
     } else {
-        0
+        None
     };
-    let newest_turn_rows = user_turns
+    let boundary = found.unwrap_or(0);
+    let latest = user_turns
         .last()
-        .filter(|_| user_turn_limit.is_some())
-        .map(|&latest| rows.len() - latest.max(boundary));
-    let row_limit = match newest_turn_rows {
+        .copied()
+        .filter(|_| user_turn_limit.is_some());
+    let newest_turn_rows = latest.map(|latest| rows.len() - latest.max(boundary));
+    let mut row_limit = match newest_turn_rows {
         Some(n) if (1..=PAGE_POLICY.max_turn_items).contains(&n) => TURN_SNAPSHOT_ROW_LIMIT,
         _ => SNAPSHOT_ROW_LIMIT,
     };
-    let first = boundary.max(rows.len().saturating_sub(row_limit));
+    let mut first = boundary.max(rows.len().saturating_sub(row_limit));
+    // Deferred work (`deferWork`, once the thread has a user turn): finished work folds first, and
+    // the window is the newest rows of what is left.
+    let folded;
+    let items: Vec<&Value> = match (defer, latest) {
+        (Some(work), Some(latest)) => {
+            folded = work.fold(timeline, &work.blocked_stored());
+            let long_turn = long_turn(timeline, found, latest, work, projection);
+            row_limit = if long_turn {
+                SNAPSHOT_ROW_LIMIT
+            } else {
+                let from = latest.max(boundary) as u64;
+                let n = folded
+                    .iter()
+                    .filter(|row| position(row) >= from)
+                    .take(PAGE_POLICY.max_turn_items + 1)
+                    .count();
+                if (1..=PAGE_POLICY.max_turn_items).contains(&n) {
+                    TURN_SNAPSHOT_ROW_LIMIT
+                } else {
+                    SNAPSHOT_ROW_LIMIT
+                }
+            };
+            let start = folded
+                .iter()
+                .position(|row| position(row) >= boundary as u64)
+                .unwrap_or(folded.len());
+            first = start.max(folded.len().saturating_sub(row_limit));
+            rows = &folded;
+            rows.iter().map(item).collect()
+        }
+        _ => items,
+    };
     let mut kept: Vec<usize> = (first..rows.len()).collect();
     let results: HashSet<&str> = kept
         .iter()
@@ -1145,6 +1278,8 @@ fn read_of(projection: &Value, mut rows: Vec<Value>, cards: Vec<Value>, kept: &K
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Window {
     Snapshot,
+    /// A bounded snapshot with deferred work (`acceptDeferredWork`).
+    Deferred,
     Read,
 }
 
@@ -1154,9 +1289,9 @@ pub(crate) enum Window {
 /// item, whose rows decide the row limit ([`window_row_limit`]). Only these items start turns
 /// ([`turn_starts`]), so they choose the same boundary as the whole timeline.
 pub(crate) fn window_anchors(inputs: &[Value], window: Window) -> (Option<&Value>, Option<&Value>) {
-    let Window::Snapshot = window else {
+    if window == Window::Read {
         return (None, None);
-    };
+    }
     let limit = PAGE_POLICY.max_user_turns.unwrap_or(0) + 2;
     let items: Vec<&Value> = inputs.iter().collect();
     let starts = turn_starts(&items);
@@ -1227,14 +1362,17 @@ pub(crate) fn bounded_read_of_window(projection: &Value, seq: u64) -> Value {
 /// A bounded snapshot's projection (`getThreadSnapshotWindow`, then
 /// `buildBoundedThreadProjection`), with the cursor to the turns before it and whether there are any.
 ///
-/// `items` are every one of the thread's turn items as stored, shown or not.
+/// `items` are every one of the thread's turn items as stored, shown or not; with `defer`
+/// (`acceptDeferredWork`), long stretches of finished work fold.
 pub(crate) fn bounded_snapshot(
     projection: &Value,
     seq: u64,
     items: &[Value],
+    defer: bool,
 ) -> (Value, Option<String>, bool) {
+    let work = defer.then(|| crate::deferred_work::WorkContext::of(projection, items));
     bounded_projection(
-        &snapshot_read(projection, &Kept::of(projection, items)),
+        &snapshot_read(projection, &Kept::of(projection, items), work.as_ref()),
         seq,
     )
 }
@@ -1245,7 +1383,7 @@ pub(crate) fn bounded_snapshot(
 /// newest page, not the whole thread.
 pub(crate) fn bounded_read(projection: &Value, seq: u64, items: &[Value]) -> Value {
     bounded_read_from(
-        snapshot_read_with(projection, None, &Kept::of(projection, items)),
+        snapshot_read_with(projection, None, &Kept::of(projection, items), None),
         seq,
     )
 }
@@ -1340,7 +1478,7 @@ mod tests {
         let projection = json!({"thread": {"id": "thread:t"}, "visibleTurnItems": rows,
             "turnItems": [], "messages": [], "plans": [], "contextHandoffs": [], "runs": []});
         let (bounded, cursor, more) =
-            bounded_snapshot(&projection, 3, array(&projection, "turnItems"));
+            bounded_snapshot(&projection, 3, array(&projection, "turnItems"), false);
         assert!(more);
         let cursor = decode_cursor(&cursor.unwrap()).unwrap();
         assert_eq!((cursor.si.as_str(), cursor.p), ("item:48", 4));

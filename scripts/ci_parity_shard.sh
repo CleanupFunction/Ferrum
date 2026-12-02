@@ -52,7 +52,6 @@ case "$shard" in
     run python3 scripts/peer_link_relay_parity.py "${both[@]}"
     run python3 scripts/peer_link_history_parity.py "${both[@]}"
     run python3 scripts/thread_history_parity.py "${both[@]}"
-    run python3 scripts/long_thread_parity.py "${both[@]}"
     run python3 scripts/client_sessions_parity.py "${both[@]}"
     run python3 scripts/peer_link_outgoing_parity.py "${both[@]}"
     run python3 scripts/shared_store_parity.py "${both[@]}" --reference-root "$checkout"
@@ -122,6 +121,11 @@ case "$shard" in
     # out the providers' status timeouts, so the suite mostly waits on the servers' timers.
     IFS=- read -r _ index count <<<"$shard"
     run python3 scripts/provider_status_parity.py "${both[@]}" --shard "$index/$count"
+    # The status shards wait on timers more than they work; the first also runs the long thread
+    # windows, which spend minutes on fake turns.
+    if [ "$index" = 1 ]; then
+      run python3 scripts/long_thread_parity.py "${both[@]}"
+    fi
     ;;
   *)
     echo "unknown shard: $shard" >&2

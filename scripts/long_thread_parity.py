@@ -21,10 +21,19 @@ rows):
 A window keeps only the records its rows name and the live ones, so on a thread longer than its
 window these show what each server keeps of every collection.
 
+A second thread, on a Codex instance of its own (`codex_long_work.json`), runs 3 turns of 160
+commands each: finished work long enough to fold (deferred work). It is compared the same way, and
+its history as the client reads it: older pages with `deferWork=1` (and with compact ids), and each
+folded group's rows (`view=work` through the group's first row, page after page).
+
+Answers are compared with their snapshot sequences masked (in `snapshotSequence` and in cursors):
+the reference numbers a thread's snapshot by its own last event, Rust by the database's.
+
 All data is fake. Nothing may leave loopback: every server runs behind the harness's loopback
 proxy, which forwards nothing (parity_harness.assert_nothing_escaped).
 """
 import argparse
+import base64
 from contextlib import ExitStack
 import itertools
 import json
@@ -46,6 +55,9 @@ from parity_harness import (PROVIDER_CLIS, RELAY_TOOLS, encode, http, isolated_g
                             recv_frame)
 
 THREAD = "thread:long-thread"
+# A thread whose turns each run 160 commands: finished work long enough to fold (deferred work).
+WORK_THREAD = "thread:long-work"
+WORK_INSTANCE = "codex-work"
 PROJECT = "project:long-thread"
 SUBSCRIBE_OPTIONS = ("acceptDeferredWork", "acceptCompactTurnItems", "acceptDedupedBodies", "acceptCompactIds")
 BOUNDED_QUERY = ("deferWork", "compactTurnItems", "dedupeBodies", "compactIds")
@@ -69,40 +81,50 @@ def start(stack, command, home, env):
                           env=env)
 
 
-def run_turns(url, cookie, workspace, turns):
-    """The project, the thread and its turns, each sent once the one before it settled."""
+def run_turns(url, cookie, thread, instance, turns):
+    """The thread and its turns, each sent once the one before it settled."""
+    rpc(url, cookie, "orchestration.dispatchCommand", {
+        "type": "thread.create", "commandId": f"create-{thread}", "threadId": thread, "projectId": PROJECT,
+        "title": "Long thread", "modelSelection": {"instanceId": instance, "model": "fixture"},
+        "runtimeMode": "full-access", "interactionMode": "default", "branch": None, "worktreePath": None,
+        "createdBy": "user", "creationSource": "web"})
+    for turn in range(turns):
+        message = f"message:{thread.split(':')[1]}-{turn}"
+        rpc(url, cookie, "orchestration.dispatchCommand", {
+            "type": "message.dispatch", "commandId": f"turn-{thread}-{turn}", "threadId": thread,
+            "messageId": message, "text": f"Run echo hi and write notes.txt ({turn})", "attachments": [],
+            "createdBy": "user", "creationSource": "web", "dispatchMode": {"type": "start_immediately"}})
+        deadline = time.monotonic() + 120
+        while True:
+            runs = rpc(url, cookie, "orchestration.getThreadProjection", {"threadId": thread}).get("runs", [])
+            run = next((r for r in runs if r.get("userMessageId") == message), None)
+            if run is not None and run.get("status") not in ACTIVE and not any(r.get("status") in ACTIVE for r in runs):
+                assert run["status"] == "completed", run
+                break
+            assert time.monotonic() < deadline, f"{thread} turn {turn} did not settle: {run}"
+            time.sleep(0.3)
+
+
+def seed(url, cookie, workspace, turns):
+    """The project, a long thread of short turns, and a thread whose turns run long work on an
+    instance of its own (`codex_long_work.json`)."""
     make_checkout(workspace, "https://github.com/example/long-thread.git")
     status, _, body = http(url, "POST", "/api/projects/mutate", encode({
         "type": "project.create", "commandId": "create-project", "projectId": PROJECT, "title": "Long thread",
         "workspaceRoot": str(workspace)}), {"Cookie": cookie, "Content-Type": "application/json"})
     assert status == 200, (status, body[:300])
-    rpc(url, cookie, "orchestration.dispatchCommand", {
-        "type": "thread.create", "commandId": "create-thread", "threadId": THREAD, "projectId": PROJECT,
-        "title": "Long thread", "modelSelection": {"instanceId": "codex", "model": "fixture"},
-        "runtimeMode": "full-access", "interactionMode": "default", "branch": None, "worktreePath": None,
-        "createdBy": "user", "creationSource": "web"})
-    for turn in range(turns):
-        message = f"message:long-{turn}"
-        rpc(url, cookie, "orchestration.dispatchCommand", {
-            "type": "message.dispatch", "commandId": f"turn-{turn}", "threadId": THREAD, "messageId": message,
-            "text": f"Run echo hi and write notes.txt ({turn})", "attachments": [], "createdBy": "user",
-            "creationSource": "web", "dispatchMode": {"type": "start_immediately"}})
-        deadline = time.monotonic() + 60
-        while True:
-            runs = rpc(url, cookie, "orchestration.getThreadProjection", {"threadId": THREAD}).get("runs", [])
-            run = next((r for r in runs if r.get("userMessageId") == message), None)
-            if run is not None and run.get("status") not in ACTIVE and not any(r.get("status") in ACTIVE for r in runs):
-                assert run["status"] == "completed", run
-                break
-            assert time.monotonic() < deadline, f"turn {turn} did not settle: {run}"
-            time.sleep(0.3)
+    run_turns(url, cookie, THREAD, "codex", turns)
+    rpc(url, cookie, "server.updateSettings", {"patch": {"providerInstances": {WORK_INSTANCE: {
+        "driver": "codex", "enabled": True, "displayName": "Long work",
+        "environment": [{"name": "FAKE_PROVIDER_SCENARIO", "value": str(FIXTURES / "codex_long_work.json")}]}}}})
+    run_turns(url, cookie, WORK_THREAD, WORK_INSTANCE, 3)
 
 
-def subscribe(url, cookie, options):
+def subscribe(url, cookie, options, thread=THREAD):
     with connect(url.replace("http", "ws", 1) + "/ws?orchestrationProtocol=2", additional_headers={"Cookie": cookie},
                  proxy=None, compression=None, max_size=None) as ws:
         ws.send(encode({"_tag": "Request", "id": "thread", "tag": "orchestration.subscribeThread",
-                        "payload": {"threadId": THREAD, "requestCompletionMarker": True, "acceptBoundedSnapshot": True,
+                        "payload": {"threadId": thread, "requestCompletionMarker": True, "acceptBoundedSnapshot": True,
                                     **options}, "headers": []}).decode())
         while True:
             frame = json.loads(recv_frame(ws, timeout=30))
@@ -115,18 +137,88 @@ def subscribe(url, cookie, options):
                 raise AssertionError(f"subscribeThread ended: {frame}")
 
 
+def history(url, cookie, thread, query):
+    status, _, body = http(url, "GET", f"/api/orchestration/threads/{quote(thread)}/history?{urlencode(query)}",
+                           None, {"Cookie": cookie, "x-t3-orchestration-protocol": "2"})
+    return {"status": status, "body": json.loads(body)}
+
+
+def anchors(rows):
+    """The rows that fold work: (item id, deferredWork)."""
+    return [(row["item"]["id"], row["item"]["deferredWork"]) for row in rows
+            if isinstance(row.get("item"), dict) and isinstance(row["item"].get("deferredWork"), dict)]
+
+
 def answers(url, cookie):
     out = {}
-    for flags in itertools.product((False, True), repeat=len(SUBSCRIBE_OPTIONS)):
-        options = {name: True for name, on in zip(SUBSCRIBE_OPTIONS, flags) if on}
-        out[f"subscribeThread {sorted(options) or ['bounded only']}"] = subscribe(url, cookie, options)
-    out["getThreadProjection"] = rpc(url, cookie, "orchestration.getThreadProjection", {"threadId": THREAD})
-    for flags in itertools.product((False, True), repeat=len(BOUNDED_QUERY)):
-        query = {name: "1" for name, on in zip(BOUNDED_QUERY, flags) if on}
-        status, _, body = http(url, "GET", f"/api/orchestration/threads/{quote(THREAD)}/bounded?{urlencode(query)}",
-                               None, {"Cookie": cookie, "x-t3-orchestration-protocol": "2"})
-        out[f"/bounded {sorted(query) or ['no query']}"] = {"status": status, "body": json.loads(body)}
+    for thread in (THREAD, WORK_THREAD):
+        label = "" if thread == THREAD else f"{thread}: "
+        for flags in itertools.product((False, True), repeat=len(SUBSCRIBE_OPTIONS)):
+            options = {name: True for name, on in zip(SUBSCRIBE_OPTIONS, flags) if on}
+            out[f"{label}subscribeThread {sorted(options) or ['bounded only']}"] = subscribe(url, cookie, options,
+                                                                                           thread)
+        out[f"{label}getThreadProjection"] = rpc(url, cookie, "orchestration.getThreadProjection",
+                                                 {"threadId": thread})
+        for flags in itertools.product((False, True), repeat=len(BOUNDED_QUERY)):
+            query = {name: "1" for name, on in zip(BOUNDED_QUERY, flags) if on}
+            status, _, body = http(url, "GET",
+                                   f"/api/orchestration/threads/{quote(thread)}/bounded?{urlencode(query)}",
+                                   None, {"Cookie": cookie, "x-t3-orchestration-protocol": "2"})
+            out[f"{label}/bounded {sorted(query) or ['no query']}"] = {"status": status, "body": json.loads(body)}
+    # The long work thread's history as the client reads it: older pages with deferred work, then
+    # each folded group's rows (`view=work` through its first row, page after page). A folded
+    # snapshot holds the whole of this thread, so the pages start at the unfolded snapshot's cursor.
+    snapshot = subscribe(url, cookie, {"acceptDeferredWork": True}, WORK_THREAD)
+    folded = anchors(snapshot["projection"]["visibleTurnItems"])
+    cursor, number = subscribe(url, cookie, {}, WORK_THREAD).get("historyCursor"), 0
+    while cursor is not None and number < 10:
+        number += 1
+        for compact in (False, True):
+            page = history(url, cookie, WORK_THREAD, {"cursor": cursor, "deferWork": "1",
+                                                      **({"compactIds": "1"} if compact else {})})
+            out[f"{WORK_THREAD}: /history page {number}{' (compact ids)' if compact else ''}"] = page
+        assert page["status"] == 200, page
+        folded += anchors(history(url, cookie, WORK_THREAD, {"cursor": cursor, "deferWork": "1"})["body"]["items"])
+        cursor = page["body"]["nextCursor"]
+    for anchor, work in folded:
+        cursor, number = work["cursor"], 0
+        while cursor is not None and number < 10:
+            number += 1
+            page = history(url, cookie, WORK_THREAD, {"cursor": cursor, "throughEntryId": anchor, "view": "work"})
+            out[f"{WORK_THREAD}: work of {anchor} page {number}"] = page
+            cursor = page["body"].get("nextCursor") if page["status"] == 200 else None
+    out[f"{WORK_THREAD}: folded groups"] = [anchor for anchor, _ in folded]
     return out
+
+
+def masked(value):
+    """`value` without its snapshot sequences: the reference numbers a thread's snapshot by its own
+    last event, Rust by the database's (a known difference); both read the same rows."""
+    if isinstance(value, dict):
+        out = {}
+        for key, entry in value.items():
+            if key == "snapshotSequence":
+                continue
+            if key in ("historyCursor", "nextCursor", "cursor") and isinstance(entry, str):
+                decoded = parity_cursor(entry)
+                out[key] = decoded if decoded is not None else entry
+            else:
+                out[key] = masked(entry)
+        return out
+    if isinstance(value, list):
+        return [masked(entry) for entry in value]
+    return value
+
+
+def parity_cursor(cursor):
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    payload.pop("seq", None)
+    return payload
 
 
 def first_difference(a, b, path="$"):
@@ -165,7 +257,7 @@ def main():
         reference_env, rust_env = server_env(temporary, "reference"), server_env(temporary, "rust")
         with ExitStack() as stack:
             url, cookie = start(stack, args.original_command, reference_home, reference_env)
-            run_turns(url, cookie, temporary / "workspace", args.turns)
+            seed(url, cookie, temporary / "workspace", args.turns)
         # The reference's rows, for the Rust server's home.
         (rust_home / "userdata").mkdir(parents=True)
         source = sqlite3.connect(reference_home / "userdata/statev2.sqlite")
@@ -180,9 +272,11 @@ def main():
                 url, cookie = start(stack, command, home, env)
                 found[name] = answers(url, cookie)
         parity_harness.assert_nothing_escaped()
+    assert found["reference"][f"{WORK_THREAD}: folded groups"], "the long work thread must fold some work"
+    assert f"{WORK_THREAD}: /history page 1" in found["reference"], "the long work thread must have older pages"
     failed = 0
     for check, original in found["reference"].items():
-        difference = first_difference(original, found["rust"][check])
+        difference = first_difference(masked(original), masked(found["rust"].get(check)))
         expected = next((reason for part, reason in XFAIL.items() if part in check), None)
         if difference is None and expected is None:
             print(f"PASS {check}")
