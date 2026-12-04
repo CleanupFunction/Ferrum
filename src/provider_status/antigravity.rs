@@ -93,9 +93,19 @@ pub(super) struct Executable {
 }
 
 fn is_executable_file(path: &Path, bytes: Option<u64>) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| {
-        m.is_file() && bytes.is_none_or(|b| m.len() == b) && m.permissions().mode() & 0o111 != 0
+        let is_exec = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
+        m.is_file() && bytes.is_none_or(|b| m.len() == b) && is_exec
     })
 }
 

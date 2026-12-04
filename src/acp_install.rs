@@ -298,10 +298,13 @@ fn executable_in_root(
         ));
     }
     // Permissions follow links, so only change the mode once the real path is known to be inside.
+    #[cfg(unix)]
     if make_executable {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755));
     }
+    #[cfg(not(unix))]
+    let _ = make_executable;
     if !std::fs::metadata(&real).is_ok_and(|m| m.is_file()) || !is_executable(&real) {
         return Err(invalid(
             "ACP Registry archive command is not a regular executable file.",

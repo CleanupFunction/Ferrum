@@ -198,7 +198,14 @@ fn link_user_skills(gemini_home: &Path, user_home: &Path) {
             if let Some(parent) = link.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::os::unix::fs::symlink(&target, &link)
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &link)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&target, &link)
+            }
         })();
         if linked.is_err() {
             tracing::warn!("Antigravity user skills are not linked into the profile.");
@@ -207,15 +214,23 @@ fn link_user_skills(gemini_home: &Path, user_home: &Path) {
 }
 
 fn make_private_dir(directory: &Path) -> Result<(), Failure> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
-        .map_err(|_| Failure::detail("The Antigravity profile directory could not be created."))?;
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(|_| {
-        Failure::detail("The Antigravity profile directory permissions could not be set.")
-    })
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)
+            .map_err(|_| Failure::detail("The Antigravity profile directory could not be created."))?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(|_| {
+            Failure::detail("The Antigravity profile directory permissions could not be set.")
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(directory)
+            .map_err(|_| Failure::detail("The Antigravity profile directory could not be created."))
+    }
 }
 
 /// `prepareAntigravityProfile`: Antigravity's private home, its settings,

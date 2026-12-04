@@ -666,6 +666,7 @@ impl Browser {
     }
 }
 
+#[cfg(unix)]
 fn signal_name(signal: i32) -> String {
     match signal {
         libc::SIGKILL => "SIGKILL",
@@ -677,6 +678,11 @@ fn signal_name(signal: i32) -> String {
         _ => return format!("signal {signal}"),
     }
     .to_owned()
+}
+
+#[cfg(not(unix))]
+fn signal_name(signal: i32) -> String {
+    format!("signal {signal}")
 }
 
 struct Page<'a> {
