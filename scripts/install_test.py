@@ -446,6 +446,34 @@ class InstallUnitTests(unittest.TestCase):
             ],
         )
 
+    def test_release_asset_name_mapping(self) -> None:
+        self.assertEqual(self.mod.release_asset_name("darwin", "arm64"), "t3code-server-darwin-arm64")
+        self.assertEqual(self.mod.release_asset_name("darwin", "x86_64"), "t3code-server-darwin-x64")
+        self.assertEqual(self.mod.release_asset_name("linux", "x86_64"), "t3code-server-linux-x64")
+        self.assertEqual(self.mod.release_asset_name("linux", "aarch64"), "t3code-server-linux-arm64")
+        with self.assertRaises(self.mod.SwitchError):
+            self.mod.release_asset_name("freebsd", "x86_64")
+        with self.assertRaises(self.mod.SwitchError):
+            self.mod.release_asset_name("linux", "riscv64")
+
+    def test_parse_and_verify_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "t3code-server-darwin-x64"
+            sample.write_bytes(b"ferrum-binary")
+            digest = self.mod.sha256_file(sample)
+            parsed = self.mod.parse_sha256sums(f"{digest}  t3code-server-darwin-x64\n{'0'*64} *other\n")
+            self.assertEqual(parsed["t3code-server-darwin-x64"], digest)
+            self.assertEqual(parsed["other"], "0" * 64)
+            self.mod.verify_sha256(sample, digest)
+            with self.assertRaises(self.mod.SwitchError):
+                self.mod.verify_sha256(sample, "0" * 64)
+
+    def test_runtime_roots_works_without_t3code_home(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("T3CODE_HOME", None)
+            roots = self.mod.runtime_roots()
+            self.assertGreaterEqual(len(roots), 1)
+
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "subprocess integration tests rely on Linux /proc")
 class InstallIntegrationTests(unittest.TestCase):

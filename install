@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import signal
@@ -41,6 +43,8 @@ ENV_PATH = STATE_ROOT / "original.env"
 DESKTOP_ENV_PATH = STATE_ROOT / "desktop.env"
 LOG_PATH = STATE_ROOT / "rust-server.log"
 DESKTOP_LOG_PATH = STATE_ROOT / "desktop-relaunch.log"
+RELEASE_REPO = os.environ.get("FERRUM_RELEASE_REPO", "CleanupFunction/Ferrum")
+BIN_CACHE_DIR = STATE_ROOT / "bin"
 # SERVER_EXIT_CODE_STATE_DIR_OWNED: another server holds userdata/server-owner.sqlite.
 EXIT_STATE_DIR_OWNED = 78
 SYSTEMD_UNIT_SUFFIX = ".service"
@@ -390,7 +394,7 @@ def runtime_roots(extra: list[Path] | None = None) -> list[Path]:
         add(Path(explicit_home))
         return roots
     current = Path.cwd()
-    for parent in [current, *current.parents[:4]]:
+    for parent in [current, *list(current.parents)[:4]]:
         add(parent / ".t3")
     add(Path.home() / ".t3")
     if sys.platform == "darwin":
@@ -1268,11 +1272,19 @@ def wait_for_rust_runtime(path: Path, pid: int, port: int, timeout: float = 10.0
 
 
 def launch_rust(
-    state: dict[str, object], bootstrap_credential: str | None = None
+    state: dict[str, object],
+    bootstrap_credential: str | None = None,
+    binary_path: Path | None = None,
 ) -> subprocess.Popen[bytes]:
-    binary = ROOT / "target" / "release" / "t3code-server"
+    if binary_path is not None:
+        binary = binary_path
+    elif isinstance(state.get("rustBinary"), str) and state["rustBinary"]:
+        binary = Path(str(state["rustBinary"]))
+    else:
+        binary = ROOT / "target" / "release" / "t3code-server"
     if not binary.exists():
-        fail(f"Rust build completed without producing {binary}")
+        fail(f"Rust server binary not found at {binary}")
+    state["rustBinary"] = str(binary)
     environment = load_saved_environment()
     environment["T3CODE_HOME"] = str(state["baseDir"])
     environment["T3CODE_HOST"] = str(state["host"])
@@ -1325,6 +1337,156 @@ def launch_rust(
     return process
 
 
+def release_asset_name(system: str | None = None, machine: str | None = None) -> str:
+    """Return the GitHub Release raw binary asset name for the current host."""
+    plat = (system or sys.platform).lower()
+    arch = (machine or platform.machine()).lower()
+    if arch in {"x86_64", "amd64"}:
+        norm_arch = "x64"
+    elif arch in {"arm64", "aarch64"}:
+        norm_arch = "arm64"
+    else:
+        fail(f"no prebuilt Ferrum binary is available for architecture {arch!r}; pass --build-from-source")
+
+    if plat == "darwin":
+        return f"t3code-server-darwin-{norm_arch}"
+    if plat.startswith("linux"):
+        return f"t3code-server-linux-{norm_arch}"
+    fail(f"no prebuilt Ferrum binary is available for platform {plat!r}; pass --build-from-source")
+
+
+def parse_sha256sums(text: str) -> dict[str, str]:
+    """Parse sha256sum output into a mapping of asset filename -> lowercase hex digest."""
+    checksums: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].lower(), parts[1].lstrip("*").strip()
+        if len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest):
+            checksums[Path(name).name] = digest
+    return checksums
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_sha256(path: Path, expected_hex: str) -> None:
+    actual = sha256_file(path)
+    if actual != expected_hex.lower():
+        fail(f"SHA-256 checksum mismatch for {path.name}: expected {expected_hex}, got {actual}")
+
+
+def fetch_release_metadata(repo: str, version: str | None = None) -> dict[str, object]:
+    if version:
+        url = f"https://api.github.com/repos/{repo}/releases/tags/{version}"
+    else:
+        url = f"https://api.github.com/repos/{repo}/releases/latest"
+    request = Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "ferrum-installer",
+        },
+    )
+    try:
+        with urlopen(request, timeout=30) as response:
+            data = json.loads(response.read().decode())
+    except HTTPError as error:
+        target_label = f"release {version}" if version else "latest release"
+        fail(f"could not fetch {target_label} from {repo} (HTTP {error.code}). Pass --build-from-source to compile locally")
+    except (URLError, OSError, ValueError) as error:
+        fail(f"could not fetch release metadata from {repo}: {error}")
+    if not isinstance(data, dict):
+        fail(f"unexpected release metadata from {repo}")
+    return data
+
+
+def download_to_path(url: str, destination: Path, mode: int = 0o755) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+    request = Request(url, headers={"User-Agent": "ferrum-installer"})
+    try:
+        with os.fdopen(fd, "wb") as stream, urlopen(request, timeout=120) as response:
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                stream.write(chunk)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, destination)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def install_release_binary(version: str | None = None, repo: str = RELEASE_REPO) -> Path:
+    """Download the matching raw binary from GitHub Releases and verify its checksum."""
+    asset_name = release_asset_name()
+    release = fetch_release_metadata(repo, version=version)
+    tag = str(release.get("tag_name") or version or "latest")
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        fail(f"release {tag} in {repo} has no downloadable assets")
+
+    asset_urls: dict[str, str] = {}
+    for entry in assets:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        url = entry.get("browser_download_url")
+        if isinstance(name, str) and isinstance(url, str):
+            asset_urls[name] = url
+
+    binary_url = asset_urls.get(asset_name)
+    if not binary_url:
+        fail(f"release {tag} in {repo} does not contain asset {asset_name!r}")
+
+    expected_sha: str | None = None
+    sums_url = asset_urls.get("SHA256SUMS.txt")
+    if sums_url:
+        try:
+            with urlopen(Request(sums_url, headers={"User-Agent": "ferrum-installer"}), timeout=30) as response:
+                checksums = parse_sha256sums(response.read().decode())
+        except (HTTPError, URLError, OSError, ValueError) as error:
+            fail(f"could not download SHA256SUMS.txt for release {tag}: {error}")
+        expected_sha = checksums.get(asset_name)
+        if not expected_sha:
+            fail(f"SHA256SUMS.txt in release {tag} does not list {asset_name!r}")
+
+    target_path = BIN_CACHE_DIR / tag / "t3code-server"
+    if target_path.exists():
+        if expected_sha is None or sha256_file(target_path) == expected_sha:
+            os.chmod(target_path, 0o755)
+            return target_path
+
+    print(f"Downloading {asset_name} ({tag}) from {repo}…", flush=True)
+    try:
+        download_to_path(binary_url, target_path, mode=0o755)
+    except (HTTPError, URLError, OSError) as error:
+        fail(f"could not download {asset_name} from {repo}: {error}")
+
+    if expected_sha is not None:
+        verify_sha256(target_path, expected_sha)
+    return target_path
+
+
 def build_rust() -> None:
     cargo = command_output(["sh", "-c", "command -v cargo"])
     if cargo is None:
@@ -1352,7 +1514,11 @@ def build_rust() -> None:
         fail("cargo build failed. The running TypeScript server was not stopped.")
 
 
-def rust_switch(assume_yes: bool = False) -> None:
+def rust_switch(
+    assume_yes: bool = False,
+    build_from_source: bool = False,
+    version: str | None = None,
+) -> None:
     if STATE_PATH.exists():
         saved = read_json(STATE_PATH)
         if saved and saved.get("mode") == "rust":
@@ -1377,7 +1543,11 @@ def rust_switch(assume_yes: bool = False) -> None:
             f"{settings_path}, starting Ferrum on {candidate['host']}:{candidate['port']}, and relaunching T3 Code.",
             assume_yes=assume_yes,
         )
-    build_rust()
+    if build_from_source:
+        build_rust()
+        binary_path = ROOT / "target" / "release" / "t3code-server"
+    else:
+        binary_path = install_release_binary(version=version)
     save_original(candidate)
     state = read_json(STATE_PATH)
     assert state is not None
@@ -1398,7 +1568,7 @@ def rust_switch(assume_yes: bool = False) -> None:
             state["desktopSettingsModified"] = True
             atomic_json(STATE_PATH, state)
             bootstrap_credential = secrets.token_urlsafe(32)
-            launch_rust(state, bootstrap_credential=bootstrap_credential)
+            launch_rust(state, bootstrap_credential=bootstrap_credential, binary_path=binary_path)
             pairing_info = create_desktop_pairing_url(
                 str(state.get("healthHost", state["host"])),
                 int(state["port"]),
@@ -1423,7 +1593,7 @@ def rust_switch(assume_yes: bool = False) -> None:
                     stop(int(candidate["pid"]), "TypeScript")
                 finally:
                     clear_tunnel_handoff(marker)
-            launch_rust(state)
+            launch_rust(state, binary_path=binary_path)
     except SwitchError as error:
         if desktop_managed and not desktop_was_quit:
             cleanup_switch_state(state)
@@ -1519,7 +1689,7 @@ def restore_desktop_original(
                 state["mode"] = "rust"
                 atomic_json(STATE_PATH, state)
                 bootstrap_credential = secrets.token_urlsafe(32)
-                launch_rust(state, bootstrap_credential=bootstrap_credential)
+                launch_rust(state, bootstrap_credential=bootstrap_credential, binary_path=binary_path)
                 pairing_info = create_desktop_pairing_url(
                     str(state.get("healthHost", state["host"])),
                     int(state["port"]),
@@ -1599,7 +1769,7 @@ def restore_original(
             # The TypeScript server's failure is the one to report; a Rust
             # server that also fails to start again comes second.
             try:
-                launch_rust(state)
+                launch_rust(state, binary_path=binary_path)
             except SwitchError as relaunch_error:
                 fail(
                     f"restarting the TypeScript server failed: {restore_error}. "
@@ -1657,6 +1827,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="quit and relaunch T3 Code Desktop without prompting when switching a desktop-managed server",
     )
+    parser.add_argument(
+        "--version",
+        default=None,
+        help="release tag to install from GitHub Releases (defaults to latest)",
+    )
+    parser.add_argument(
+        "--build-from-source",
+        action="store_true",
+        help="compile t3code-server locally with cargo instead of downloading a release binary",
+    )
     return parser.parse_args()
 
 
@@ -1668,7 +1848,11 @@ def main() -> int:
         status()
         return 0
     if args.rust:
-        rust_switch(assume_yes=args.yes)
+        rust_switch(
+            assume_yes=args.yes,
+            build_from_source=args.build_from_source,
+            version=args.version,
+        )
     else:
         state = read_json(STATE_PATH)
         if state is None:

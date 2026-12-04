@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (defaults to build-YYYYMMDD-<sha>)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: blacksmith-16vcpu-ubuntu-2404
+            target: x86_64-unknown-linux-gnu
+            bin: t3code-server
+            asset: t3code-server-linux-x64
+          - runner: blacksmith-16vcpu-ubuntu-2404-arm
+            target: aarch64-unknown-linux-gnu
+            bin: t3code-server
+            asset: t3code-server-linux-arm64
+          - runner: blacksmith-12vcpu-macos-15
+            target: aarch64-apple-darwin
+            bin: t3code-server
+            asset: t3code-server-darwin-arm64
+          - runner: blacksmith-12vcpu-macos-15
+            target: x86_64-apple-darwin
+            bin: t3code-server
+            asset: t3code-server-darwin-x64
+          - runner: blacksmith-16vcpu-windows-2025
+            target: x86_64-pc-windows-msvc
+            bin: t3code-server.exe
+            asset: t3code-server-windows-x64.exe
+          - runner: blacksmith-16vcpu-windows-2025
+            target: aarch64-pc-windows-msvc
+            bin: t3code-server.exe
+            asset: t3code-server-windows-arm64.exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          cargo build --locked --release --target "${{ matrix.target }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          if [[ "${{ matrix.asset }}" != *.exe ]]; then
+            chmod +x "dist/${{ matrix.asset }}"
+          fi
+
+      - name: Upload raw binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums and release notes
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="build-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          (
+            cd release-assets
+            sha256sum t3code-server-* > SHA256SUMS.txt
+          )
+
+          PREV_TAG=$(git tag --sort=-creatordate | grep -vxF "$TAG" | head -n 1 || true)
+          if [ -n "$PREV_TAG" ]; then
+            NOTES=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %h %s (%an)")
+          else
+            NOTES=$(git log -n 20 --no-merges --pretty=format:"- %h %s (%an)")
+          fi
+          if [ -z "$NOTES" ]; then
+            NOTES="No new commits since ${PREV_TAG:-initial commit}."
+          fi
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/release-notes.md"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "$TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
